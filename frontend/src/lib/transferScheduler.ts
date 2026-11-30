@@ -43,7 +43,10 @@ function startEntry(sessionId: string, queue: SessionQueue, entry: QueueEntry): 
                 startEntry(sessionId, queue, next);
                 return;
             }
-            if (queue.active === 0) queues.delete(sessionId);
+            // 队列可能已被 clearScheduledTransfers 摘除（断线/擦除），而同一
+            // 会话随后又建了新队列：无条件 delete 会把新队列从 Map 中误删，
+            // 之后的传输将绕过并发上限与同 ID 去重。只删除自己这一份。
+            if (queue.active === 0 && queues.get(sessionId) === queue) queues.delete(sessionId);
         });
 }
 
@@ -80,15 +83,26 @@ export function cancelScheduledTransfer(sessionId: string, id: string): boolean 
     const [removed] = queue.pending.splice(index, 1);
     if (removed) queue.ids.delete(removed.id);
     removed?.onCancel?.();
-    if (queue.active === 0 && queue.pending.length === 0) queues.delete(sessionId);
+    // 同 finally：只清理仍然是当前队列的这个对象，避免误删后来新建的队列
+    if (queue.active === 0 && queue.pending.length === 0 && queues.get(sessionId) === queue) {
+        queues.delete(sessionId);
+    }
     return true;
 }
 
 /** 会话断开/关闭时丢弃该会话的排队任务，避免之后对已失效会话发起传输 */
 export function clearScheduledTransfers(sessionId: string): void {
     const queue = queues.get(sessionId);
-    if (queue) {
-        for (const entry of queue.pending) entry.onCancel?.();
-    }
+    if (!queue) return;
+    // 先摘除并清空 pending，再通知取消：
+    // 1) 只调 onCancel 而保留条目时，仍在执行的任务结束会从 pending 取出
+    //    下一个继续启动，已取消的传输照样发到已失效的会话上；
+    // 2) 先摘除可让 onCancel 中同步重新入队的任务进入新队列，
+    //    而不是加进这个马上被丢弃的队列。
     queues.delete(sessionId);
+    const dropped = queue.pending;
+    queue.pending = [];
+    for (const entry of dropped) {
+        entry.onCancel?.();
+    }
 }

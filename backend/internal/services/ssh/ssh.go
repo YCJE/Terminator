@@ -199,14 +199,22 @@ type SshService struct {
 	mu       sync.RWMutex
 	sessions map[string]*activeSession
 
-	// connecting 记录正在建立连接的会话 ID。Disconnect 只能在会话已注册时
-	// 找到清理目标，而连接建立（TCP + 握手 + 认证）可能持续数十秒；用户在
-	// "连接中"关闭标签时若不留下标记，Connect 成功后会话会永久遗留在
-	// sessions 里，既不断开也不再有任何视图引用。
-	connecting map[string]struct{}
-	// cancelled 记录在连接建立期间被取消的会话 ID：Connect 注册会话时
-	// 发现该标记会立即自行清理并返回失败，而不是留下一个"幽灵会话"。
-	cancelled map[string]struct{}
+	// connecting 记录每个会话当前所有在途连接尝试的序号。Disconnect 只能在
+	// 会话已注册时找到清理目标，而连接建立（TCP + 握手 + 认证）可能持续
+	// 数十秒；用户在"连接中"关闭标签时若不留下标记，Connect 成功后会话会
+	// 永久遗留在 sessions 里，既不断开也不再有任何视图引用。
+	//
+	// 按尝试序号记录而不是仅记录会话 ID：同一会话可能在旧连接尚未返回时
+	// 又发起新的连接（用户快速断开/重连），旧尝试结束时若无条件删除标记，
+	// 会把新尝试的"连接中"状态与取消意图一起抹掉。用集合而非单个序号，
+	// 是因为 Disconnect 必须取消此刻全部在途尝试，而不只是最后发起的那次。
+	connecting map[string]map[uint64]struct{}
+	// cancelled 记录被取消的连接尝试序号（序号全局唯一）：
+	// Connect 在注册点发现自己的序号被标记时立即自行清理并返回失败，
+	// 而不是留下一个"幽灵会话"。
+	cancelled map[uint64]struct{}
+	// connectSeq 单调递增，用于给每次连接尝试分配唯一序号。
+	connectSeq uint64
 
 	// knownHostsPath is the location of the known_hosts file used for
 	// Trust-On-First-use host key verification. Storing pinned host keys
@@ -409,8 +417,8 @@ func NewSshService(emitter SSHEmitter, logDir string) *SshService {
 	return &SshService{
 		emitter:         emitter,
 		sessions:        make(map[string]*activeSession),
-		connecting:      make(map[string]struct{}),
-		cancelled:       make(map[string]struct{}),
+		connecting:      make(map[string]map[uint64]struct{}),
+		cancelled:       make(map[uint64]struct{}),
 		knownHostsPath:  defaultKnownHostsPath(),
 		connPool:        make(map[string]*pooledConn),
 		retired:         make(map[*ssh.Client]int),
@@ -553,13 +561,27 @@ func (s *SshService) Connect(config *SSHConnectionConfig) error {
 
 	// 标记"连接建立中"：此期间 Disconnect 找不到 sessions 条目，只能依靠
 	// 该标记与 cancelled 集合把取消意图传递到下面的注册点。
+	// 每次尝试记录独立序号，清理时只删除属于自己的那一项。
 	s.mu.Lock()
-	s.connecting[config.ID] = struct{}{}
+	s.connectSeq++
+	gen := s.connectSeq
+	attempts := s.connecting[config.ID]
+	if attempts == nil {
+		attempts = make(map[uint64]struct{})
+		s.connecting[config.ID] = attempts
+	}
+	attempts[gen] = struct{}{}
 	s.mu.Unlock()
 	defer func() {
 		s.mu.Lock()
-		delete(s.connecting, config.ID)
-		delete(s.cancelled, config.ID)
+		if attempts := s.connecting[config.ID]; attempts != nil {
+			delete(attempts, gen)
+			if len(attempts) == 0 {
+				delete(s.connecting, config.ID)
+			}
+		}
+		// 序号全局唯一，直接按序号清理本次尝试的取消标记。
+		delete(s.cancelled, gen)
 		s.mu.Unlock()
 	}()
 
@@ -702,7 +724,8 @@ func (s *SshService) Connect(config *SSHConnectionConfig) error {
 		logFile:     logFile,
 		agentCloser: agentCloser,
 	}
-	_, cancelled := s.cancelled[config.ID]
+	// 只认本次尝试的取消标记：更早或更晚的尝试被取消不应影响这一次。
+	_, cancelled := s.cancelled[gen]
 	if !cancelled {
 		s.sessions[config.ID] = currentSession
 	}
@@ -2014,8 +2037,10 @@ func (s *SshService) Disconnect(sessionID string) {
 	// 旧会话存在时上面已按正常流程清理，但 Connect 尚未执行到注册点：
 	// 只依据 exists 判断会让它在稍后把新连接注册进去，用户关掉的标签
 	// 于是在后端留下一条无人使用的连接，直到应用退出才释放。
-	if _, connecting := s.connecting[sessionID]; connecting {
-		s.cancelled[sessionID] = struct{}{}
+	// 只标记当前所有在途尝试的序号：它们都发生在断开之前，注册时必须丢弃；
+	// 断开之后才开始的新连接不在集合中，仍可正常建立。
+	for gen := range s.connecting[sessionID] {
+		s.cancelled[gen] = struct{}{}
 	}
 	s.mu.Unlock()
 

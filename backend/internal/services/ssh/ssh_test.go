@@ -22,8 +22,8 @@ func newTestSshService() *SshService {
 		sessionForwards: make(map[string][]string),
 		forwardConns:    make(map[string]map[net.Conn]struct{}),
 		sessions:        make(map[string]*activeSession),
-		connecting:      make(map[string]struct{}),
-		cancelled:       make(map[string]struct{}),
+		connecting:      make(map[string]map[uint64]struct{}),
+		cancelled:       make(map[uint64]struct{}),
 		probes:          make(map[*ssh.Client]*connProbe),
 		latencyProbes:   make(map[*ssh.Client]*latencyProbe),
 	}
@@ -449,5 +449,26 @@ func TestSessionLogFilename(t *testing.T) {
 		if strings.ContainsAny(got, `/\`) {
 			t.Errorf("sessionLogFilename(%q) = %q，结果不能包含路径分隔符", c.id, got)
 		}
+	}
+}
+
+// Disconnect 必须取消掉调用时全部在途的连接尝试（同一会话可能有多次并发尝试），
+// 但不得影响断开之后才开始的新尝试，否则用户重连会立刻被误判为"已取消"。
+func TestDisconnectCancelsAllInFlightAttempts(t *testing.T) {
+	svc := newTestSshService()
+	svc.connecting["s1"] = map[uint64]struct{}{3: {}, 7: {}}
+
+	svc.Disconnect("s1")
+
+	for _, gen := range []uint64{3, 7} {
+		if _, ok := svc.cancelled[gen]; !ok {
+			t.Errorf("在途尝试 %d 未被标记取消", gen)
+		}
+	}
+
+	// 断开后新发起的尝试不应被上一轮的取消标记误伤
+	svc.connecting["s1"][9] = struct{}{}
+	if _, ok := svc.cancelled[9]; ok {
+		t.Error("断开之后才开始的新尝试不应被取消")
 	}
 }
