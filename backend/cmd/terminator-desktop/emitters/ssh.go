@@ -9,7 +9,7 @@ import (
 )
 
 type WailsSSHEmitter struct {
-	app *application.App
+	queue *eventQueue
 }
 
 type SSHDataPayload struct {
@@ -44,18 +44,21 @@ const (
 )
 
 func NewWailsSSHEmitter(app *application.App) *WailsSSHEmitter {
-	return &WailsSSHEmitter{app: app}
+	// ssh:data / ssh:closed / ssh:auth-prompt 共用同一队列，保证同一会话最后的输出先于断开事件到达。
+	return &WailsSSHEmitter{queue: newWailsEventQueue(app)}
 }
 
 func (e *WailsSSHEmitter) EmitData(sessionID string, data []byte) {
-	e.app.Event.Emit(SSHDataEvent, SSHDataPayload{
+	// 立即编码为字符串，不保留调用方 buffer 引用
+	encoded := base64.StdEncoding.EncodeToString(data)
+	e.queue.enqueue(SSHDataEvent, SSHDataPayload{
 		ID:   sessionID,
-		Data: base64.StdEncoding.EncodeToString(data),
+		Data: encoded,
 	})
 }
 
 func (e *WailsSSHEmitter) EmitClosed(sessionID string) {
-	e.app.Event.Emit(SSHClosedEvent, SSHClosedPayload{
+	e.queue.enqueue(SSHClosedEvent, SSHClosedPayload{
 		ID: sessionID,
 	})
 }
@@ -66,7 +69,7 @@ func (e *WailsSSHEmitter) EmitAuthPrompt(request sshsvc.AuthPromptRequest) {
 	for i, prompt := range request.Prompts {
 		items[i] = SSHAuthItem{Prompt: prompt.Prompt, Echo: prompt.Echo}
 	}
-	e.app.Event.Emit(SSHAuthPromptEvent, SSHAuthPromptPayload{
+	e.queue.enqueue(SSHAuthPromptEvent, SSHAuthPromptPayload{
 		RequestID:   request.RequestID,
 		SessionID:   request.SessionID,
 		Host:        request.Host,

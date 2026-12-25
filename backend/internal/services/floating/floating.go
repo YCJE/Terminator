@@ -76,8 +76,14 @@ type DockPayload struct {
 type windowRecord struct {
 	window  *application.WebviewWindow
 	payload Payload
-	// keepAlive 由 DockBack 置位：关闭窗口时不断开会话，所有权已交回主窗口
+	// keepAlive 由 DockBack 置位：关闭窗口时不断开会话，所有权已交回主窗口。
+	// 读写都必须持有 s.mu（Wails 的 WindowClosing 回调在独立 goroutine 中执行）。
 	keepAlive bool
+	// closed 表示已收到关闭事件（即使回调早于 map 登记执行也会被记录）
+	closed bool
+	// owned 表示该窗口已成功登记进 s.windows（代表它拥有会话所有权）；
+	// 重复会话被拒绝或登记前就被关闭的窗口 owned=false，关闭时不得断开共享会话。
+	owned bool
 }
 
 type Service struct {
@@ -163,22 +169,48 @@ func (s *Service) OpenFloatingTerminal(req Request) (string, error) {
 	})
 
 	record := &windowRecord{window: win, payload: payload}
+
+	// 必须在写入 s.windows 之前注册 WindowClosing：
+	// Wails 把 WindowClosing 推入全局 channel 后由独立 goroutine 处理，且各监听器
+	// 回调也在独立 goroutine 并发执行（见 WebviewWindow.HandleWindowEvent）。
+	// 若先登记 map、后注册监听器，期间窗口被秒关或 CloseAllFloatingWindows 关闭时
+	// 我们的监听器不在快照里，s.windows[token] 会永久残留（钉住含密码/私钥的配置，
+	// 并导致 ensureSessionFree 永远拒绝该会话再次浮动）。
+	win.OnWindowEvent(events.Common.WindowClosing, func(*application.WindowEvent) {
+		s.markWindowClosed(token, record)
+	})
+
 	s.mu.Lock()
+	duplicate := false
 	for _, existing := range s.windows {
 		if existing.payload.SessionID == sessionID {
-			s.mu.Unlock()
-			// 竞态：另一个请求在初始检查之后登记了同一会话。放弃本次创建的窗口，
-			// 否则两个窗口都会认为连接归自己所有。
-			win.Close()
-			return "", errors.New("该会话已在浮动窗口中打开")
+			duplicate = true
+			break
 		}
 	}
-	s.windows[token] = record
+	closedEarly := record.closed
+	if !duplicate && !closedEarly {
+		record.owned = true
+		s.windows[token] = record
+	}
 	s.mu.Unlock()
 
-	win.OnWindowEvent(events.Common.WindowClosing, func(*application.WindowEvent) {
-		s.handleWindowClosed(token)
-	})
+	if duplicate {
+		// 竞态：另一个请求在初始检查之后登记了同一会话。放弃本次创建的窗口，
+		// 否则两个窗口都会认为连接归自己所有。由于未写入 s.windows，回调不会断开共享会话。
+		win.Close()
+		return "", errors.New("该会话已在浮动窗口中打开")
+	}
+
+	// 兜底：若窗口在监听器注册前就已经进入关闭流程（或从全局窗口表移除），
+	// 确保回收记录并向调用方返回错误，让主窗口保留自己的会话标签而不是留下孤儿窗口记录。
+	_, exists := s.app.Window.GetByID(win.ID())
+	if closedEarly || !exists || !win.IsVisible() {
+		s.markWindowClosed(token, record)
+		win.Close()
+		return "", errors.New("浮动窗口在创建过程中已关闭")
+	}
+
 	return token, nil
 }
 
@@ -258,16 +290,25 @@ func (s *Service) CloseAllFloatingWindows() {
 	}
 }
 
-// handleWindowClosed 释放窗口记录；会话仍归本窗口时关闭后端连接。
-func (s *Service) handleWindowClosed(token string) {
+// markWindowClosed 释放窗口记录；会话仍归本窗口时关闭后端连接。
+// 通过 record.closed 保证幂等：即使回调与登记交错或多次收到事件也只清理一次。
+func (s *Service) markWindowClosed(token string, record *windowRecord) {
 	s.mu.Lock()
-	record, ok := s.windows[token]
-	delete(s.windows, token)
+	alreadyClosed := record.closed
+	record.closed = true
+	wasOwned := record.owned
+	if s.windows[token] == record {
+		delete(s.windows, token)
+	}
+	keepAlive := record.keepAlive
+	payload := record.payload
 	s.mu.Unlock()
-	if !ok || record.keepAlive {
+
+	// 只有完成过登记、首次收到关闭、且未交还所有权给主窗口（keepAlive）时才断开连接。
+	// 重复会话被拒绝而主动 Close 的窗口 wasOwned=false，绝不会误断主窗口持有的会话。
+	if alreadyClosed || !wasOwned || keepAlive {
 		return
 	}
-	payload := record.payload
 	if payload.Kind == "local" {
 		s.localClose(payload.SessionID)
 		return

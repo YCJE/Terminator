@@ -23,6 +23,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/google/uuid"
 	"github.com/pkg/sftp"
 	sshagent "github.com/xanzy/ssh-agent"
 	"golang.org/x/crypto/ssh"
@@ -268,11 +269,14 @@ type SshService struct {
 	authMu      sync.Mutex
 	authWaiters map[string]chan authAnswer
 
-	// agentForwards 记录每个池化 client 上已注册的 agent 转发处理器及引用它的会话数。
-	// ForwardToAgent 只能对同一个 *ssh.Client 注册一次，第二个会话再注册会失败；
-	// 而处理器按 client 生效、不属于某个会话，若各会话结束时各自关闭，先结束的会话
-	// 会把仍在运行的其它会话的 agent 转发一并断掉。因此按 client 共享并在
-	// 引用归零时关闭。
+	// agentForwards 记录每个池化 client 上已注册的 agent 转发处理器。
+	// HandleChannelOpen 的处理器与 client 绑定且不可注销（重复注册会返回
+	// "already have handler"），而 ForwardToAgent 内部读取的是注册时传入的
+	// agent 连接：若在会话引用归零时关闭 agent 连接并删除表项，下一个会话
+	// 重新注册会失败，且旧处理器仍在向已关闭的 agent 连接转发请求，导致该
+	// 池化 client 后续所有会话的 agent 转发永久失效。
+	// 因此处理器与 client 同生命周期：整个 client 存活期间只注册一次、复用
+	// 同一个 agent 连接，仅在 client 连接断开（client.Wait 返回）时关闭并清理。
 	agentForwards   map[*ssh.Client]*agentForwardState
 	agentForwardsMu sync.Mutex
 }
@@ -284,6 +288,7 @@ type agentForwardState struct {
 }
 
 // agentForwardLease 是单个会话对共享 agent 转发的引用，Close 时递减引用计数。
+// 计数只作诊断统计，不触发关闭（见 agentForwards 字段注释）。
 type agentForwardLease struct {
 	svc    *SshService
 	client *ssh.Client
@@ -294,19 +299,10 @@ type agentForwardLease struct {
 func (l *agentForwardLease) Close() error {
 	l.once.Do(func() {
 		l.svc.agentForwardsMu.Lock()
-		st, ok := l.svc.agentForwards[l.client]
-		var toClose io.Closer
-		if ok && st == l.state {
+		if st, ok := l.svc.agentForwards[l.client]; ok && st == l.state && st.refs > 0 {
 			st.refs--
-			if st.refs <= 0 {
-				delete(l.svc.agentForwards, l.client)
-				toClose = st.closer
-			}
 		}
 		l.svc.agentForwardsMu.Unlock()
-		if toClose != nil {
-			_ = toClose.Close()
-		}
 	})
 	return nil
 }
@@ -315,23 +311,52 @@ func (l *agentForwardLease) Close() error {
 // 返回的 Closer 由会话持有，会话结束时调用一次即可。
 func (s *SshService) acquireAgentForward(client *ssh.Client) (io.Closer, error) {
 	s.agentForwardsMu.Lock()
-	defer s.agentForwardsMu.Unlock()
 
 	if st, ok := s.agentForwards[client]; ok {
 		st.refs++
+		s.agentForwardsMu.Unlock()
 		return &agentForwardLease{svc: s, client: client, state: st}, nil
 	}
+	s.agentForwardsMu.Unlock()
 
+	// sshagent.New 与 ForwardToAgent 均涉及本地管道/注册表 I/O，放在锁外执行；
+	// 若期间另一 goroutine 抢先完成注册，下方二次检查会复用先注册的处理器。
 	ag, ac, err := sshagent.New()
 	if err != nil {
 		return nil, err
 	}
+
+	// 注册动作放进锁内串行完成（HandleChannelOpen 只是内存 map 操作，
+	// ForwardToAgent 不发起网络 I/O，不会长时间占用锁）。
+	s.agentForwardsMu.Lock()
+	if st, ok := s.agentForwards[client]; ok {
+		st.refs++
+		s.agentForwardsMu.Unlock()
+		_ = ac.Close()
+		return &agentForwardLease{svc: s, client: client, state: st}, nil
+	}
 	if err := agent.ForwardToAgent(client, ag); err != nil {
+		s.agentForwardsMu.Unlock()
 		_ = ac.Close()
 		return nil, err
 	}
 	st := &agentForwardState{closer: ac, refs: 1}
 	s.agentForwards[client] = st
+	s.agentForwardsMu.Unlock()
+
+	// client 连接断开时 HandleChannelOpen 的 channel 会关闭、ForwardToAgent 的
+	// 处理循环随之退出；此处等 client.Wait 结束后关闭底层 agent 连接并清理表项。
+	// 同时把这次未用到的本地 keyring 引用释放掉（ac 由本 goroutine 持有直到关闭）。
+	go func() {
+		_ = client.Wait()
+		s.agentForwardsMu.Lock()
+		if cur, ok := s.agentForwards[client]; ok && cur == st {
+			delete(s.agentForwards, client)
+		}
+		s.agentForwardsMu.Unlock()
+		_ = st.closer.Close()
+	}()
+
 	return &agentForwardLease{svc: s, client: client, state: st}, nil
 }
 
@@ -726,18 +751,23 @@ func (s *SshService) Connect(config *SSHConnectionConfig) error {
 	}
 	// 只认本次尝试的取消标记：更早或更晚的尝试被取消不应影响这一次。
 	_, cancelled := s.cancelled[gen]
+	var forwardIDs []string
+	var forwardListeners []net.Listener
 	if !cancelled {
 		s.sessions[config.ID] = currentSession
+		// 替换旧会话时必须与安装新会话在同一临界区摘除旧转发：若先安装再清理，
+		// 期间刚为新会话登记的转发会被 cleanupForwards 按 sessionID 一并误删，
+		// 而调用方已收到"创建成功"。
+		// 注意：被取消的旧尝试绝不能摘除转发——同 ID 的新会话可能已经注册并建好
+		// 自己的转发，误摘会让健康会话的端口转发凭空失效。
+		forwardIDs, forwardListeners = s.detachForwardsLocked(config.ID)
 	}
-	// 替换旧会话时必须与安装新会话在同一临界区摘除旧转发：若先安装再清理，
-	// 期间刚为新会话登记的转发会被 cleanupForwards 按 sessionID 一并误删，
-	// 而调用方已收到"创建成功"。
-	forwardIDs, forwardListeners := s.detachForwardsLocked(config.ID)
 	s.mu.Unlock()
 
 	if cancelled {
-		// 用户已在"连接中"关闭该标签：不注册会话，立即回收刚建立的连接，
-		// 否则它会一直挂在 sessions 里直到应用退出。
+		// 用户已在"连接中"关闭该标签：不注册会话，只回收本次尝试自建的资源。
+		// 不关闭现有转发、不发 EmitClosed：前端 Connect reject 已处理本次失败，
+		// 误发 closed 会把同 ID 刚建立的新会话在前端标记为已断开。
 		_ = pw.Close()
 		_ = pr.Close()
 		_ = session.Close()
@@ -748,8 +778,6 @@ func (s *SshService) Connect(config *SSHConnectionConfig) error {
 		if logFile != nil {
 			_ = logFile.Close()
 		}
-		s.closeForwardListeners("", forwardIDs, forwardListeners)
-		s.emitter.EmitClosed(config.ID)
 		return apperror.SSHSessionNotFound()
 	}
 
@@ -1048,7 +1076,10 @@ func (s *SshService) releaseClient(config *SSHConnectionConfig, client *ssh.Clie
 
 // dialSSH 建立 SSH 连接，支持直连、代理和 Jump Host
 func (s *SshService) dialSSH(config *SSHConnectionConfig) (*ssh.Client, error) {
-	authMethods, err := s.authMethods(config)
+	// 交互式认证问答可能持续数十秒（OTP/人工确认），需要延长握手 socket deadline；
+	// ext 由 newSSHClient 在实际建立目标连接时绑定到底层 net.Conn。
+	ext := &connDeadlineExtender{}
+	authMethods, err := s.authMethods(config, ext)
 	if err != nil {
 		return nil, apperror.SSHConnectionFailed("failed to prepare authentication", err)
 	}
@@ -1076,10 +1107,10 @@ func (s *SshService) dialSSH(config *SSHConnectionConfig) (*ssh.Client, error) {
 	targetAddr := joinHostPort(config.Host, config.Port)
 
 	if config.JumpHost != nil {
-		return s.dialThroughJumpHost(config, clientConfig, targetAddr)
+		return s.dialThroughJumpHost(config, clientConfig, targetAddr, ext)
 	}
 
-	client, err := dialWithProxy("tcp", targetAddr, clientConfig, config)
+	client, err := dialWithProxy("tcp", targetAddr, clientConfig, config, ext)
 	if err != nil {
 		return nil, apperror.SSHConnectionFailed(fmt.Sprintf("failed to connect to %s", targetAddr), err)
 	}
@@ -1093,7 +1124,7 @@ func (s *SshService) dialSSH(config *SSHConnectionConfig) (*ssh.Client, error) {
 //
 // 任一步失败都会关闭已建立的各级连接；目标连接断开时同样清理整条链路，
 // 避免中间连接泄漏。
-func (s *SshService) dialThroughJumpHost(config *SSHConnectionConfig, targetConfig *ssh.ClientConfig, targetAddr string) (*ssh.Client, error) {
+func (s *SshService) dialThroughJumpHost(config *SSHConnectionConfig, targetConfig *ssh.ClientConfig, targetAddr string, targetExts ...*connDeadlineExtender) (*ssh.Client, error) {
 	// 展开跳板机链，最外层在前
 	var chain []*JumpHostConfig
 	for jh := config.JumpHost; jh != nil; jh = jh.JumpHost {
@@ -1185,7 +1216,7 @@ func (s *SshService) dialThroughJumpHost(config *SSHConnectionConfig, targetConf
 		return nil, apperror.SSHConnectionFailed(fmt.Sprintf("failed to tunnel to %s via jump host", targetAddr), err)
 	}
 
-	last, err := newSSHClient(conn, targetAddr, targetConfig, connectionTimeout(config))
+	last, err := newSSHClient(conn, targetAddr, targetConfig, connectionTimeout(config), targetExts...)
 	if err != nil {
 		cleanup()
 		return nil, apperror.SSHConnectionFailed(fmt.Sprintf("failed to establish SSH via jump host to %s", targetAddr), err)
@@ -1210,14 +1241,14 @@ func (s *SshService) dialThroughJumpHost(config *SSHConnectionConfig, targetConf
 
 // dialWithProxy 建立 SSH 连接，可选通过 HTTP 或 SOCKS5 代理。
 // 如果 config.ProxyType 为空，使用直连 ssh.Dial。
-func dialWithProxy(network, addr string, sshConfig *ssh.ClientConfig, config *SSHConnectionConfig) (*ssh.Client, error) {
+func dialWithProxy(network, addr string, sshConfig *ssh.ClientConfig, config *SSHConnectionConfig, exts ...*connDeadlineExtender) (*ssh.Client, error) {
 	dialTimeout := connectionTimeout(config)
 	if config.ProxyType == "" {
 		conn, err := net.DialTimeout(network, addr, dialTimeout)
 		if err != nil {
 			return nil, err
 		}
-		return newSSHClient(conn, addr, sshConfig, dialTimeout)
+		return newSSHClient(conn, addr, sshConfig, dialTimeout, exts...)
 	}
 
 	proxyAddr := joinHostPort(config.ProxyHost, config.ProxyPort)
@@ -1263,7 +1294,29 @@ func dialWithProxy(network, addr string, sshConfig *ssh.ClientConfig, config *SS
 
 	// 与直连一致：握手/认证阶段必须带上 deadline，否则代理隧道已建立但
 	// 服务端不响应时会永久阻塞
-	return newSSHClient(conn, addr, sshConfig, dialTimeout)
+	return newSSHClient(conn, addr, sshConfig, dialTimeout, exts...)
+}
+
+// connDeadlineExtender 让 keyboard-interactive 问答阶段延长握手 socket deadline。
+// newSSHClient 在握手前把初始超时（默认 15s）设置在 conn 上，若用户花 20 秒填写
+// OTP，回调返回后任何 conn.Write 都会立即报 i/o timeout 导致认证失败。
+type connDeadlineExtender struct {
+	mu   sync.Mutex
+	conn net.Conn
+}
+
+func (e *connDeadlineExtender) bind(conn net.Conn) {
+	e.mu.Lock()
+	e.conn = conn
+	e.mu.Unlock()
+}
+
+func (e *connDeadlineExtender) extend(d time.Duration) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.conn != nil {
+		_ = e.conn.SetDeadline(time.Now().Add(d))
+	}
 }
 
 // newSSHClient 在已建立的 TCP 连接上完成 SSH 握手与认证，并对握手阶段设置
@@ -1273,7 +1326,12 @@ func dialWithProxy(network, addr string, sshConfig *ssh.ClientConfig, config *SS
 // 不返回 banner、或认证阶段不再响应时，NewClientConn 没有任何 deadline，
 // Connect 会永久阻塞并占住 fd/goroutine（用户界面表现为"连接中"永不结束）。
 // 这里在握手前设置读写 deadline，成功后立即清除，避免影响后续长连接。
-func newSSHClient(conn net.Conn, addr string, sshConfig *ssh.ClientConfig, timeout time.Duration) (*ssh.Client, error) {
+func newSSHClient(conn net.Conn, addr string, sshConfig *ssh.ClientConfig, timeout time.Duration, exts ...*connDeadlineExtender) (*ssh.Client, error) {
+	for _, ext := range exts {
+		if ext != nil {
+			ext.bind(conn)
+		}
+	}
 	if timeout > 0 {
 		_ = conn.SetDeadline(time.Now().Add(timeout))
 	}
@@ -1447,7 +1505,7 @@ func parseCertificateSigner(key ssh.Signer, certificate string) (ssh.Signer, err
 }
 
 // authMethods 组装一次连接可用的全部认证方式。
-func (s *SshService) authMethods(config *SSHConnectionConfig) ([]ssh.AuthMethod, error) {
+func (s *SshService) authMethods(config *SSHConnectionConfig, extenders ...*connDeadlineExtender) ([]ssh.AuthMethod, error) {
 	methods, err := buildAuthMethods(config.PrivateKey, config.PrivateKeyPassphrase, config.Password, config.Certificate)
 	if err != nil {
 		return nil, err
@@ -1455,7 +1513,7 @@ func (s *SshService) authMethods(config *SSHConnectionConfig) ([]ssh.AuthMethod,
 	// keyboard-interactive：部分服务器（尤其是开启 MFA 的）只开放该认证方式，
 	// 因此只要存在密码或用户显式开启就加入候选；是否真正弹窗由问题内容决定。
 	if config.KeyboardInteractive || config.Password != "" {
-		methods = append(methods, s.keyboardInteractiveAuth(config))
+		methods = append(methods, s.keyboardInteractiveAuth(config, extenders...))
 	}
 	return methods, nil
 }
@@ -1509,14 +1567,20 @@ func (s *SshService) CancelAuthPrompt(requestID string) error {
 	return nil
 }
 
-// sessionUsesClient 判断指定会话当前是否仍绑定到该 client。
-// 端口转发在 Listen 与登记之间可能与 Disconnect 交错：登记的 listener
-// 不会再被 cleanupForwards 看到，必须登记后二次校验并自行回收。
-func (s *SshService) sessionUsesClient(sessionID string, client *ssh.Client) bool {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	active, ok := s.sessions[sessionID]
-	return ok && active.client == client
+// poisonClient 把仍指向 client 的连接池条目摘除（已有持有者转入 retired 计数）。
+// 当某次操作确认底层 TCP 已处于黑洞状态并主动关闭 client 时调用，防止后续
+// acquire 再从池中取到这条已经断开的连接。
+func (s *SshService) poisonClient(client *ssh.Client) {
+	if client == nil {
+		return
+	}
+	s.connPoolMu.Lock()
+	defer s.connPoolMu.Unlock()
+	for key, pc := range s.connPool {
+		if pc.client == client {
+			_ = s.detachLocked(key)
+		}
+	}
 }
 
 // isCurrentSession 判断 current 是否仍注册在 sessions 中。
@@ -1555,13 +1619,13 @@ func (s *SshService) takeAuthWaiter(requestID string) (chan authAnswer, bool) {
 }
 
 // keyboardInteractiveAuth 构造 keyboard-interactive 认证方法。
-func (s *SshService) keyboardInteractiveAuth(config *SSHConnectionConfig) ssh.AuthMethod {
-	return ssh.KeyboardInteractive(s.keyboardInteractiveChallenge(config))
+func (s *SshService) keyboardInteractiveAuth(config *SSHConnectionConfig, extenders ...*connDeadlineExtender) ssh.AuthMethod {
+	return ssh.KeyboardInteractive(s.keyboardInteractiveChallenge(config, extenders...))
 }
 
 // keyboardInteractiveChallenge 返回处理服务器问答的回调。
 // 纯密码问题优先用已保存密码自动回答；其余问题推送到前端弹窗。
-func (s *SshService) keyboardInteractiveChallenge(config *SSHConnectionConfig) ssh.KeyboardInteractiveChallenge {
+func (s *SshService) keyboardInteractiveChallenge(config *SSHConnectionConfig, extenders ...*connDeadlineExtender) ssh.KeyboardInteractiveChallenge {
 	return func(_ string, instruction string, questions []string, echos []bool) ([]string, error) {
 		if len(questions) > maxAuthQuestions {
 			questions = questions[:maxAuthQuestions]
@@ -1601,7 +1665,9 @@ func (s *SshService) keyboardInteractiveChallenge(config *SSHConnectionConfig) s
 			return nil, errors.New("服务器要求交互式认证，但当前环境无法显示问答输入")
 		}
 
-		requestID := fmt.Sprintf("%s-%d", config.ID, time.Now().UnixNano())
+		// 不能用 time.Now().UnixNano()：Windows 时钟分辨率有限，同一时钟滴答内
+		// 两次并发问答会得到相同 requestID，后一个覆盖前一个 waiter，导致 A 的答案发给 B。
+		requestID := config.ID + "-" + uuid.NewString()
 		waiter := make(chan authAnswer, 1)
 		s.authMu.Lock()
 		s.authWaiters[requestID] = waiter
@@ -1611,6 +1677,15 @@ func (s *SshService) keyboardInteractiveChallenge(config *SSHConnectionConfig) s
 			delete(s.authWaiters, requestID)
 			s.authMu.Unlock()
 		}()
+
+		promptTimeout := authPromptTimeout
+		// 用户填写 OTP 的时间以 promptTimeout 计，底层握手 socket 的 deadline 必须
+		// 同步顺延，否则超过初始握手超时（15s）后提交答案会立即 i/o timeout。
+		for _, ext := range extenders {
+			if ext != nil {
+				ext.extend(promptTimeout + 15*time.Second)
+			}
+		}
 
 		prompter.EmitAuthPrompt(AuthPromptRequest{
 			RequestID:   requestID,
@@ -1633,8 +1708,8 @@ func (s *SshService) keyboardInteractiveChallenge(config *SSHConnectionConfig) s
 				responses[i] = answer.responses[i]
 			}
 			return responses, nil
-		case <-time.After(authPromptTimeout):
-			return nil, fmt.Errorf("交互式认证等待输入超时（%s）", authPromptTimeout)
+		case <-time.After(promptTimeout):
+			return nil, fmt.Errorf("交互式认证等待输入超时（%s）", promptTimeout)
 		}
 	}
 }
@@ -2082,6 +2157,14 @@ func (s *SshService) DisconnectAll() {
 	for id := range s.sessions {
 		ids = append(ids, id)
 	}
+	// 仅遍历 s.sessions 会漏掉仍在握手/认证中的在途连接：它们尚未注册到 sessions，
+	// 若不标记取消，擦除/锁库完成后它们才姗姗来迟地注册成无人管理的孤儿连接。
+	// 此后新发起的连接尝试序号不在 cancelled 中，仍可正常建立。
+	for _, attempts := range s.connecting {
+		for gen := range attempts {
+			s.cancelled[gen] = struct{}{}
+		}
+	}
 	s.mu.Unlock()
 
 	for _, id := range ids {
@@ -2104,12 +2187,10 @@ func (s *SshService) GetSFTPClient(sessionID string) (*sftp.Client, error) {
 		return nil, apperror.SSHSessionNotFound()
 	}
 
-	// 在锁外创建：sftp.NewClient 需打开子系统通道并完成协议握手，属于可能长时间
+	// 在锁外创建：SFTP 握手需打开子系统通道并完成协议握手，属于可能长时间
 	// 阻塞的网络 I/O。若在持有 s.mu 写锁时执行，一旦服务端无响应，Input/Resize/
 	// Disconnect 等所有需要该锁的操作都会一并挂死，用户连"断开"都无法自救。
-	client, err := sftp.NewClient(active.client,
-		sftp.MaxConcurrentRequestsPerFile(8),
-	)
+	client, err := newSFTPClientOnSession(active.client)
 	if err != nil {
 		return nil, fmt.Errorf("创建 SFTP 客户端失败: %w", err)
 	}
@@ -2190,53 +2271,81 @@ func (s *SshService) NewSFTPClient(sessionID string) (*sftp.Client, error) {
 	if !exists || sshClient == nil {
 		return nil, apperror.SSHSessionNotFound()
 	}
-	return sftp.NewClient(sshClient,
-		sftp.MaxConcurrentRequestsPerFile(8),
-	)
+	return newSFTPClientOnSession(sshClient)
 }
 
-// openCommandSession 在 deadline 前创建 SSH 会话；deadline 为零值表示不超时。
+// newSFTPClientOnSession 在 sshClient 上打开 SFTP 子系统并返回客户端。
 //
-// x/crypto/ssh 的 NewSession 不接受 context：连接僵死（服务器不再回应握手）时
-// 它会永久阻塞。批量执行命令明明传入了超时，前端却会一直等不到返回。
-// 因此把创建放进独立 goroutine，超时后立即返回错误；后台再等它真正返回，
-// 并关闭迟到的会话，避免句柄泄漏。
-func openCommandSession(client *ssh.Client, deadline time.Time) (*ssh.Session, error) {
-	type sessionResult struct {
-		session *ssh.Session
-		err     error
+// 不直接调用 sftp.NewClient 的原因（已核实 pkg/sftp v1.13.10 源码）：
+//  1. sftp.NewClient 在 RequestSubsystem 失败、newClientPipe 内部 sendInit/recvVersion
+//     失败等路径只调用 StdinPipe 的 Close（仅发送 channel EOF，见 sessionStdin.Close），
+//     从不调用 session.Close()（发送 CHANNEL_CLOSE），会在共享 SSH 连接上遗留半开
+//     通道与未退出的 stderr 拷贝 goroutine。
+//  2. sftp 的 client.Close() 只 CloseWrite 然后等待内部 recv goroutine 退出，若远端
+//     收到 EOF 后不主动关闭 channel，Close 会一直阻塞到 TCP 断开。
+//
+// 这里手动创建 session 并包装 stdin 写入器，使任何失败路径与后续 client.Close()
+// 都同时关闭底层 SSH channel，并让 stderr 被排空以避免通道窗口被塞满。
+func newSFTPClientOnSession(sshClient *ssh.Client) (*sftp.Client, error) {
+	session, err := sshClient.NewSession()
+	if err != nil {
+		return nil, err
 	}
-	results := make(chan sessionResult, 1)
-	go func() {
-		session, err := client.NewSession()
-		results <- sessionResult{session: session, err: err}
+	ok := false
+	defer func() {
+		if !ok {
+			_ = session.Close()
+		}
 	}()
 
-	if deadline.IsZero() {
-		r := <-results
-		if r.err != nil {
-			return nil, fmt.Errorf("创建命令会话失败: %w", r.err)
-		}
-		return r.session, nil
+	pw, err := session.StdinPipe()
+	if err != nil {
+		return nil, err
+	}
+	pr, err := session.StdoutPipe()
+	if err != nil {
+		return nil, err
+	}
+	perr, err := session.StderrPipe()
+	if err != nil {
+		return nil, err
 	}
 
-	remaining := time.Until(deadline)
-	timer := time.NewTimer(remaining)
-	defer timer.Stop()
-	select {
-	case r := <-results:
-		if r.err != nil {
-			return nil, fmt.Errorf("创建命令会话失败: %w", r.err)
-		}
-		return r.session, nil
-	case <-timer.C:
-		go func() {
-			if r := <-results; r.session != nil {
-				_ = r.session.Close()
-			}
-		}()
-		return nil, fmt.Errorf("创建命令会话超时（%s）", remaining)
+	if err := session.RequestSubsystem("sftp"); err != nil {
+		return nil, err
 	}
+
+	// 与 sftp.NewClient 一致排空远端 stderr；session/channel 关闭时 perr 返回 EOF，
+	// 该 goroutine 自然退出。channel 关闭后读 Stderr 是并发安全的。
+	go func() {
+		_, _ = io.Copy(io.Discard, perr)
+	}()
+
+	wrapped := &sftpSessionStdin{WriteCloser: pw, session: session}
+	// NewClientPipe 在所有错误路径都会调用 wrapped.Close()，配合上方 defer 双保险。
+	client, err := sftp.NewClientPipe(pr, wrapped, sftp.MaxConcurrentRequestsPerFile(8))
+	if err != nil {
+		return nil, err
+	}
+	ok = true
+	return client, nil
+}
+
+// sftpSessionStdin 把 sftp.Client.Close 的关闭动作扩展为先发 EOF 再发 CHANNEL_CLOSE，
+// 使远端子系统与本地 mux 同步关闭通道，sftp 内部 recv goroutine 能立即读到 EOF 退出。
+type sftpSessionStdin struct {
+	io.WriteCloser
+	session *ssh.Session
+	once    sync.Once
+}
+
+func (w *sftpSessionStdin) Close() error {
+	var err error
+	w.once.Do(func() {
+		err = w.WriteCloser.Close()
+		_ = w.session.Close()
+	})
+	return err
 }
 
 // ExecCommand 在指定会话的 SSH 连接上执行非交互式命令，返回合并的 stdout+stderr 输出。
@@ -2245,6 +2354,15 @@ func openCommandSession(client *ssh.Client, deadline time.Time) (*ssh.Session, e
 func (s *SshService) ExecCommand(sessionID string, command string, timeout time.Duration) (string, error) {
 	return s.ExecCommandLimited(sessionID, command, timeout, maxExecOutputBytes)
 }
+
+// 命令超时后的分级处理等待时间：
+// 先给 session.Close()（仅发送 CHANNEL_CLOSE）留一段时间让正常 sshd 杀掉命令并回应；
+// 若底层 TCP 已进入黑洞状态（对端不回应任何报文），session.Close() 不会解除本地
+// session.Run 的阻塞，此时才关闭底层 client 的 TCP 连接打断所有阻塞读。
+var (
+	execSessionCloseGrace = 2 * time.Second
+	execBlackholeCloseMax = 3 * time.Second
+)
 
 // ExecCommandLimited 与 ExecCommand 相同，但允许调用方指定输出上限。
 //
@@ -2264,47 +2382,86 @@ func (s *SshService) ExecCommandLimited(sessionID string, command string, timeou
 		return "", apperror.SSHSessionNotFound()
 	}
 
-	// 超时覆盖整个调用（含创建会话），而不是只约束命令执行阶段
-	var deadline time.Time
-	if timeout > 0 {
-		deadline = time.Now().Add(timeout)
-	}
+	// 与 CombinedOutput 等价（stdout/stderr 合并），但输出有硬上限。
+	out := &cappedBuffer{limit: limit}
+	doneCh := make(chan struct{})
 
-	session, err := openCommandSession(active.client, deadline)
-	if err != nil {
-		return "", err
-	}
+	// session 的创建与 Run 放在同一工作 goroutine：超时后若它尚未返回，通过
+	// closeSession 通知其一旦拿到 session 立即关闭，并由下方黑洞兜底关闭底层 TCP，
+	// 确保 NewSession 与 Run 都不会因黑洞连接永久悬挂泄漏 goroutine。
+	var mu sync.Mutex
+	var session *ssh.Session
+	var runErr error
+	closeRequested := false
 
-	// 使用 sync.Once 确保 session.Close() 只执行一次，避免并发关闭竞态
-	var closeOnce sync.Once
-	closeSession := func() { closeOnce.Do(func() { _ = session.Close() }) }
+	closeSession := func() {
+		mu.Lock()
+		closeRequested = true
+		sess := session
+		mu.Unlock()
+		if sess != nil {
+			_ = sess.Close()
+		}
+	}
 	defer closeSession()
 
-	// 超时控制：通过 context 取消 session
-	if !deadline.IsZero() {
-		remaining := time.Until(deadline)
-		if remaining <= 0 {
-			return "", fmt.Errorf("命令执行超时（%s）", timeout)
+	go func() {
+		defer close(doneCh)
+		sess, err := active.client.NewSession()
+		if err != nil {
+			runErr = fmt.Errorf("创建命令会话失败: %w", err)
+			return
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), remaining)
-		defer cancel()
-		go func() {
-			<-ctx.Done()
-			if ctx.Err() == context.DeadlineExceeded {
-				// 超时后直接关闭 session，使 CombinedOutput 返回
-				// 不调用 session.Signal：它使用 wantReply=true 会阻塞等待服务器响应，
-				// 如果服务器无响应（正是超时的原因），Signal 会永久阻塞
-				closeSession()
-			}
-		}()
+		mu.Lock()
+		session = sess
+		closedEarly := closeRequested
+		mu.Unlock()
+		if closedEarly {
+			_ = sess.Close()
+		}
+		sess.Stdout = out
+		sess.Stderr = out
+		runErr = sess.Run(command)
+	}()
+
+	// timeout 为 0 表示不超时
+	if timeout <= 0 {
+		<-doneCh
+		return out.String(), runErr
 	}
 
-	// 与 CombinedOutput 等价（stdout/stderr 合并），但输出有硬上限
-	out := &cappedBuffer{limit: limit}
-	session.Stdout = out
-	session.Stderr = out
-	err = session.Run(command)
-	return out.String(), err
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-doneCh:
+		return out.String(), runErr
+	case <-timer.C:
+	}
+
+	// 第一次超时：先只关闭本会话的 channel，不误伤同一池化连接上的其它终端/SFTP。
+	closeSession()
+
+	graceTimer := time.NewTimer(execSessionCloseGrace)
+	defer graceTimer.Stop()
+	select {
+	case <-doneCh:
+		// 正常 sshd 收到关闭后杀掉了命令并回应了 CHANNEL_CLOSE
+		return out.String(), fmt.Errorf("命令执行超时（%s）", timeout)
+	case <-graceTimer.C:
+	}
+
+	// 宽限期后仍未退出：判定底层连接僵死/黑洞。将其从连接池摘除（防止后续会话
+	// 复用坏连接）并关闭底层 client TCP，使卡死的 NewSession/Run 全部立即返回。
+	s.poisonClient(active.client)
+	_ = active.client.Close()
+
+	finalTimer := time.NewTimer(execBlackholeCloseMax)
+	defer finalTimer.Stop()
+	select {
+	case <-doneCh:
+	case <-finalTimer.C:
+	}
+	return out.String(), fmt.Errorf("命令执行超时（%s），底层连接已无响应", timeout)
 }
 
 // maxExecOutputBytes 限制单条非交互命令收集的输出总量（stdout+stderr 合并）。
@@ -2387,15 +2544,63 @@ func (s *SshService) AddPortForward(spec *PortForwardSpec) error {
 
 	switch spec.Type {
 	case "local":
-		return s.startLocalForward(spec, active.client)
+		return s.startLocalForward(spec, active.client, active)
 	case "remote":
-		return s.startRemoteForward(spec, active.client)
+		return s.startRemoteForward(spec, active.client, active)
 	default:
 		return fmt.Errorf("unsupported forward type: %s", spec.Type)
 	}
 }
 
-func (s *SshService) startLocalForward(spec *PortForwardSpec, client *ssh.Client) error {
+// forwardSessionCurrent 确认发起转发时的会话实例仍是当前注册实例。
+// 不能只比较 *ssh.Client 指针：重连同主机时连接池可能复用同一个 client，
+// 若只比 client 指针，旧 AddPortForward 迟到的 Listen 会挂到新会话名下，
+// 成为前端不可见的僵尸端口转发。
+func (s *SshService) forwardSessionCurrent(sessionID string, active *activeSession) bool {
+	if active == nil {
+		return true
+	}
+	return s.isCurrentSession(sessionID, active)
+}
+
+// removeOwnedPortForward 仅当登记的 listener 仍是本次创建的实例时才移除，
+// 避免误删并发下同 ID 的新转发条目。
+func (s *SshService) removeOwnedPortForward(forwardID string, expected net.Listener, sessionID string) {
+	s.forwardsMu.Lock()
+	cur, ok := s.forwards[forwardID]
+	if !ok || cur != expected {
+		s.forwardsMu.Unlock()
+		if expected != nil {
+			closeResourceWithTimeout("port forward listener", expected)
+		}
+		return
+	}
+	delete(s.forwards, forwardID)
+	if ids := s.sessionForwards[sessionID]; len(ids) > 0 {
+		kept := ids[:0]
+		for _, id := range ids {
+			if id != forwardID {
+				kept = append(kept, id)
+			}
+		}
+		if len(kept) == 0 {
+			delete(s.sessionForwards, sessionID)
+		} else {
+			s.sessionForwards[sessionID] = kept
+		}
+	}
+	s.forwardsMu.Unlock()
+
+	if expected != nil {
+		closeResourceWithTimeout("port forward listener", expected)
+	}
+	s.closeForwardConns(forwardID)
+}
+
+func (s *SshService) startLocalForward(spec *PortForwardSpec, client *ssh.Client, active *activeSession) error {
+	if !s.forwardSessionCurrent(spec.SessionID, active) {
+		return apperror.SSHSessionNotFound()
+	}
 	// 安全加固：LocalHost 为空时默认绑定回环地址 127.0.0.1，
 	// 避免 net.Listen("tcp", ":port") 绑定 0.0.0.0 将所有网卡暴露到局域网。
 	// 通配地址（0.0.0.0 / ::）明确拒绝：隧道内没有任何鉴权，一旦监听所有网卡，
@@ -2439,11 +2644,11 @@ func (s *SshService) startLocalForward(spec *PortForwardSpec, client *ssh.Client
 	s.sessionForwards[spec.SessionID] = append(s.sessionForwards[spec.SessionID], spec.ID)
 	s.forwardsMu.Unlock()
 
-	// Disconnect 可能已在 Listen 之后、登记之前执行完 cleanupForwards：
+	// Disconnect 或重连替换可能已在 Listen 之后、登记之前执行完：
 	// 这个 listener 不会被任何清理路径看到，必须立即自行回收，
 	// 否则本地端口被永久占用、转发计数逐步耗尽。
-	if client != nil && !s.sessionUsesClient(spec.SessionID, client) {
-		_ = s.RemovePortForward(spec.ID)
+	if !s.forwardSessionCurrent(spec.SessionID, active) {
+		s.removeOwnedPortForward(spec.ID, listener, spec.SessionID)
 		return apperror.SSHSessionNotFound()
 	}
 
@@ -2506,7 +2711,10 @@ func (s *SshService) startLocalForward(spec *PortForwardSpec, client *ssh.Client
 	return nil
 }
 
-func (s *SshService) startRemoteForward(spec *PortForwardSpec, client *ssh.Client) error {
+func (s *SshService) startRemoteForward(spec *PortForwardSpec, client *ssh.Client, active *activeSession) error {
+	if !s.forwardSessionCurrent(spec.SessionID, active) {
+		return apperror.SSHSessionNotFound()
+	}
 	// 空 RemoteHost 会拼成 ":port"，让 SSH 服务端在 0.0.0.0 上监听，
 	// 把端口暴露给远端整个网络。与本地转发一致，默认绑定远端回环地址。
 	remoteHost := strings.TrimSpace(spec.RemoteHost)
@@ -2538,9 +2746,9 @@ func (s *SshService) startRemoteForward(spec *PortForwardSpec, client *ssh.Clien
 	s.sessionForwards[spec.SessionID] = append(s.sessionForwards[spec.SessionID], spec.ID)
 	s.forwardsMu.Unlock()
 
-	// 同本地转发：登记后确认会话仍然存在，否则立即回收远端监听
-	if client != nil && !s.sessionUsesClient(spec.SessionID, client) {
-		_ = s.RemovePortForward(spec.ID)
+	// 同本地转发：登记后确认发起时的会话实例仍然存在且未被替换，否则立即回收远端监听
+	if !s.forwardSessionCurrent(spec.SessionID, active) {
+		s.removeOwnedPortForward(spec.ID, listener, spec.SessionID)
 		return apperror.SSHSessionNotFound()
 	}
 
@@ -2883,6 +3091,7 @@ func (s *SshService) cleanupSession(sessionID string, current *activeSession) {
 		// 清理该会话的所有端口转发监听器
 		s.cleanupForwards(sessionID)
 		closeResourceWithTimeout("sftp client", current.sftpClient)
+		closeRetiredSFTP(current.retiredSFTP)
 		closeResourceWithTimeout("ssh agent", current.agentCloser)
 		s.emitter.EmitClosed(sessionID)
 	} else {

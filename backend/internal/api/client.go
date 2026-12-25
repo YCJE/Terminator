@@ -118,6 +118,11 @@ func do[Req any, Res any](
 		attempts = maxAttempts
 	}
 
+	// 在同一逻辑请求的所有重试中固定使用同一个 token：
+	// 若每次重试重读全局 token，切换服务器中途换了新 token 后，发往旧服务器 URL 的
+	// 重试会携带新服务器的 Bearer 凭据（跨服务器泄漏），旧服务器返回 401 还会误清新 token。
+	token := c.getToken()
+
 	var lastErr error
 	for attempt := 1; attempt <= attempts; attempt++ {
 		if attempt > 1 {
@@ -135,7 +140,7 @@ func do[Req any, Res any](
 		if attemptTimeout > 0 {
 			attemptCtx, cancel = context.WithTimeout(ctx, attemptTimeout)
 		}
-		result, retryable, err := doOnce[Res](attemptCtx, c, reqUrl, jsonData, reqBody != nil)
+		result, retryable, err := doOnce[Res](attemptCtx, c, reqUrl, token, jsonData, reqBody != nil)
 		cancel()
 		if err == nil {
 			return result, nil
@@ -155,6 +160,7 @@ func doOnce[Res any](
 	ctx context.Context,
 	c *Client,
 	reqUrl string,
+	token string,
 	jsonData []byte,
 	hasBody bool,
 ) (*Res, bool, error) {
@@ -174,7 +180,7 @@ func doOnce[Res any](
 		req.Header.Set("Content-Type", "application/json")
 	}
 
-	if token := c.getToken(); token != "" {
+	if token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
 	}
 

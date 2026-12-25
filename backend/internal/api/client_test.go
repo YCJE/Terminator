@@ -123,3 +123,63 @@ func TestRetryStopsOnContextCancel(t *testing.T) {
 		t.Fatalf("取消后不应继续重试，调用次数 = %d", got)
 	}
 }
+
+// 同一逻辑请求的重试必须沿用首次固定的 token：中途全局 token 被切换服务器更新时，
+// 发往旧服务器的重试不能携带新服务器的 Bearer 凭据（跨服务器泄漏）。
+func TestRetryUsesFixedTokenAcrossAttempts(t *testing.T) {
+	c := newTestClient()
+	c.SetToken("token-for-server-a")
+
+	var auths []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		auths = append(auths, r.Header.Get("Authorization"))
+		if len(auths) == 1 {
+			// 首次请求失败后，另一 goroutine 把全局 token 换成了服务器 B 的凭据
+			c.SetToken("token-for-server-b")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(SyncResponse{Blobs: []EncryptedBlob{}, SyncTime: Timestamp(time.Now().UTC())})
+	}))
+	defer srv.Close()
+
+	if _, err := c.Sync(context.Background(), srv.URL, &SyncRequest{}); err != nil {
+		t.Fatalf("重试后应成功，实际 %v", err)
+	}
+	if len(auths) != 2 {
+		t.Fatalf("预期请求 2 次，实际 %d 次", len(auths))
+	}
+	for i, h := range auths {
+		if h != "Bearer token-for-server-a" {
+			t.Fatalf("第 %d 次尝试 Authorization = %q，期望固定使用 token-for-server-a", i+1, h)
+		}
+	}
+}
+
+// 单条脏时间戳不应让整个同步响应解码失败而阻塞整轮同步：坏条目落为零时间，
+// 由上层跳过零时间条目；合法条目照常解析。
+func TestTimestampUnmarshalToleratesDirtyValue(t *testing.T) {
+	raw := `{
+		"blobs": [
+			{"id":"bad","updatedAt":"not-a-timestamp","isDeleted":false,"blob":"x"},
+			{"id":"ok","updatedAt":"2026-12-25T01:02:03.000000000Z","isDeleted":false,"blob":"y"}
+		],
+		"syncTime":"2026-12-25T01:03:04Z"
+	}`
+	var res SyncResponse
+	if err := json.Unmarshal([]byte(raw), &res); err != nil {
+		t.Fatalf("单条脏时间戳不应导致整个响应解码失败: %v", err)
+	}
+	if len(res.Blobs) != 2 {
+		t.Fatalf("预期 2 条 blob，实际 %d", len(res.Blobs))
+	}
+	if !time.Time(res.Blobs[0].UpdatedAt).IsZero() {
+		t.Fatalf("脏时间戳应归零，实际 %v", res.Blobs[0].UpdatedAt)
+	}
+	if time.Time(res.Blobs[1].UpdatedAt).IsZero() {
+		t.Fatal("合法时间戳不应被置零")
+	}
+	if time.Time(res.SyncTime).IsZero() {
+		t.Fatal("合法 syncTime 不应被置零")
+	}
+}

@@ -7,13 +7,13 @@ const (
 )
 
 type WailsUpdaterEmitter struct {
-	app *application.App
+	queue *eventQueue
 }
 
 func NewWailsUpdaterEmitter(app *application.App) *WailsUpdaterEmitter {
-	return &WailsUpdaterEmitter{app: app}
+	return &WailsUpdaterEmitter{queue: newWailsEventQueue(app)}
 }
 
 func (e *WailsUpdaterEmitter) EmitProgress(percent uint) {
-	e.app.Event.Emit(UpdaterProgressEvent, percent)
+	e.queue.enqueue(UpdaterProgressEvent, percent)
 }

@@ -28,17 +28,18 @@ type SFTPTransferCompletePayload struct {
 // WailsSFTPEmitter 通过 Wails 事件总线向前端推送 SFTP 传输进度与完成事件。
 // 它实现了 sftp.SFTPEmitter 接口（结构化匹配，无需显式声明）。
 type WailsSFTPEmitter struct {
-	app *application.App
+	queue *eventQueue
 }
 
 // NewWailsSFTPEmitter 创建基于 Wails 事件总线的 SFTP emitter。
 func NewWailsSFTPEmitter(app *application.App) *WailsSFTPEmitter {
-	return &WailsSFTPEmitter{app: app}
+	// 进度与完成共用同一队列：确保最后一次进度不会排在 complete 之后到达。
+	return &WailsSFTPEmitter{queue: newWailsEventQueue(app)}
 }
 
 // EmitTransferProgress 推送单次传输的实时进度。
 func (e *WailsSFTPEmitter) EmitTransferProgress(sessionID string, transferID string, filename string, transferred int64, total int64) {
-	e.app.Event.Emit(SFTPProgressEvent, SFTPTransferProgressPayload{
+	e.queue.enqueue(SFTPProgressEvent, SFTPTransferProgressPayload{
 		SessionID:   sessionID,
 		TransferID:  transferID,
 		Filename:    filename,
@@ -49,7 +50,7 @@ func (e *WailsSFTPEmitter) EmitTransferProgress(sessionID string, transferID str
 
 // EmitTransferComplete 推送传输完成事件（成功或失败）。
 func (e *WailsSFTPEmitter) EmitTransferComplete(sessionID string, transferID string, success bool, errMsg string) {
-	e.app.Event.Emit(SFTPCompleteEvent, SFTPTransferCompletePayload{
+	e.queue.enqueue(SFTPCompleteEvent, SFTPTransferCompletePayload{
 		SessionID:  sessionID,
 		TransferID: transferID,
 		Success:    success,

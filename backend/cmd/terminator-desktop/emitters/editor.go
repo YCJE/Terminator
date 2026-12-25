@@ -17,17 +17,17 @@ type EditorSavedPayload struct {
 // WailsEditorEmitter 通过 Wails 事件总线推送编辑器回传结果。
 // 它实现了 editor.EditorEmitter 接口（结构化匹配，无需显式声明）。
 type WailsEditorEmitter struct {
-	app *application.App
+	queue *eventQueue
 }
 
 // NewWailsEditorEmitter 创建基于 Wails 事件总线的编辑器 emitter。
 func NewWailsEditorEmitter(app *application.App) *WailsEditorEmitter {
-	return &WailsEditorEmitter{app: app}
+	return &WailsEditorEmitter{queue: newWailsEventQueue(app)}
 }
 
 // EmitEditorSaved 推送一次自动回传的结果。
 func (e *WailsEditorEmitter) EmitEditorSaved(sessionID string, remotePath string, success bool, conflict bool, errMsg string) {
-	e.app.Event.Emit(EditorSavedEvent, EditorSavedPayload{
+	e.queue.enqueue(EditorSavedEvent, EditorSavedPayload{
 		SessionID:  sessionID,
 		RemotePath: remotePath,
 		Success:    success,

@@ -132,6 +132,10 @@ func (s *SyncService) Authenticate(ctx context.Context) error {
 		return err
 	}
 
+	// 防御绕过 syncGate 的直接绑定调用：保险库已锁定时不应把刚签发的 Token 写回内存
+	if !s.vault.IsUnlocked() {
+		return ErrUnauthenticated
+	}
 	s.client.SetToken(res.AccessToken)
 	return nil
 }
@@ -279,16 +283,18 @@ func (s *SyncService) Sync(ctx context.Context) (err error) {
 	// 必然重叠，与轮询间隔、退避和请求耗时的变化无关。
 	queryAt := time.Now()
 	previousQueryAt := s.lastLocalQueryAt
-	if previousQueryAt.IsZero() {
-		// 进程首次同步没有上一轮查询时刻：以当前时刻为基准（等价于只回退
-		// SyncMargin），实际范围由同步游标决定，避免退化为无意义的全量重扫
-		// （游标为空时 SinceBound 本身已返回 epoch）。
-		previousQueryAt = queryAt
-	}
 	s.lastLocalQueryAt = queryAt
 
 	pushBound := timeutil.SinceBound(lastSyncString)
-	if localBound := timeutil.Format(previousQueryAt.Add(-timeutil.SyncMargin)); localBound < pushBound {
+	if previousQueryAt.IsZero() {
+		// 进程启动后的首轮同步：本地 lastLocalQueryAt 是内存状态，重启即归零。
+		// 若服务器时钟领先本地（例如游标记为 10:10，本地当前才 10:02），而用户在
+		// 退出前修改了主机（updated_at=10:01，早于游标），用 now-SyncMargin 会把
+		// 重启前超过 2 秒未推送的本地修改永久漏掉（游标却照常推进）。
+		// 首轮以 Epoch 全量扫一次本地并幂等上传（服务端按时间戳比较只写更新副本），
+		// 开销极小且彻底消除跨时钟源的缝隙。
+		pushBound = timeutil.Epoch()
+	} else if localBound := timeutil.Format(previousQueryAt.Add(-timeutil.SyncMargin)); localBound < pushBound {
 		pushBound = localBound
 	}
 

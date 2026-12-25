@@ -74,7 +74,12 @@ export function LockScreen() {
     const [isLoading, setIsLoading] = useState(false);
 
     useEffect(() => {
-        AuthService.HasUser()
+        // 前端每次加载都把 isUnlocked 初始化为 false 展示锁屏：若此前后端 vault 仍处于
+        // 解锁态（例如解锁状态下渲染进程重载/崩溃恢复），不主动 LockVault 会让锁屏变成
+        // 摆设——任何人无需口令即可直接调 GetAll 拿到全部明文密码与私钥。
+        AuthService.LockVault()
+            .catch(() => {})
+            .then(() => AuthService.HasUser())
             .then((exists) => {
                 setHasUser(exists);
                 setMode(exists ? "login" : "select");
@@ -232,8 +237,10 @@ export function LockScreen() {
                             <AlertDialog>
                                 <AlertDialogTrigger asChild>
                                     <button type="button"
+                                        disabled={isLoading}
                                         className="text-xs text-[var(--fg-subtle)] underline-offset-2
-                                                   transition-colors hover:text-destructive hover:underline">
+                                                   transition-colors hover:text-destructive hover:underline
+                                                   disabled:cursor-not-allowed disabled:opacity-50">
                                         {t("forgot_password")}
                                     </button>
                                 </AlertDialogTrigger>
@@ -250,6 +257,7 @@ export function LockScreen() {
                                     <AlertDialogFooter>
                                         <AlertDialogCancel>{t("cancel", {ns: "common"})}</AlertDialogCancel>
                                         <AlertDialogAction
+                                            disabled={isLoading}
                                             onClick={handleResetVault}
                                             className="bg-destructive text-destructive-foreground
                                                        hover:bg-destructive/90">

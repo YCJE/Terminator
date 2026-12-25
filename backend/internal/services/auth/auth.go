@@ -55,6 +55,31 @@ type AuthService struct {
 	loginMu         sync.Mutex
 	loginFailures   int
 	loginLockedTill time.Time
+
+	// stateMu 串行化保险库解锁状态与 users 行的变更（登录/注册/锁定/擦除/备份恢复）。
+	// 不加这把锁时：两个并发注册都通过 HasUser 检查写入不同用户名的两行，
+	// GetUser 固定取 rowid 第一行，vault 里的 masterKey 却来自另一行，导致数据永久无法解密；
+	// 在途 Login 也会在 WipeData 清空数据库后重新把 vault 解锁成已失效的密钥。
+	// 通过 SetSharedGates 与 BackupService 共享同一把锁。
+	stateOnce sync.Once
+	stateMu   *sync.Mutex
+	// dataGate 与 blob 的 saveItem/deleteItem 互斥：防止擦除/导入提交后，
+	// 已预先拷出旧主密钥副本的在途保存把旧密文写进新库。
+	// 全局锁顺序固定为：syncGate(PauseSync) → stateMu → dataGate → 数据库连接，
+	// 严禁在 stateMu/dataGate 内再获取 syncGate(PauseSync)。
+	dataGate *sync.RWMutex
+}
+
+// ensureGates 惰性初始化锁，兼容测试中直接字面量构造 AuthService 的场景。
+func (s *AuthService) ensureGates() {
+	s.stateOnce.Do(func() {
+		if s.stateMu == nil {
+			s.stateMu = &sync.Mutex{}
+		}
+		if s.dataGate == nil {
+			s.dataGate = &sync.RWMutex{}
+		}
+	})
 }
 
 type UserInfo struct {
@@ -85,6 +110,21 @@ func NewAuthService(
 		vault:       vault,
 		client:      client,
 		settingsSvc: settingsSvc,
+		stateMu:     &sync.Mutex{},
+		dataGate:    &sync.RWMutex{},
+	}
+}
+
+// SetSharedGates 注入与 BackupService / blob 写入路径共享的状态锁与数据写入门闩。
+//
+//wails:ignore 仅由后端装配（main.go）调用，参数无法 JSON 序列化
+func (s *AuthService) SetSharedGates(stateMu *sync.Mutex, dataGate *sync.RWMutex) {
+	s.ensureGates()
+	if stateMu != nil {
+		s.stateMu = stateMu
+	}
+	if dataGate != nil {
+		s.dataGate = dataGate
 	}
 }
 
@@ -132,6 +172,10 @@ func validatePasswordLength(password string) error {
 }
 
 func (s *AuthService) RegisterLocal(ctx context.Context, username, password string) error {
+	s.ensureGates()
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+
 	if err := validatePasswordLength(password); err != nil {
 		return err
 	}
@@ -216,6 +260,7 @@ func (s *AuthService) RegisterLocal(ctx context.Context, username, password stri
 	}
 
 	s.vault.Unlock(masterKey, loginKey)
+	s.resetLoginFailures()
 	return nil
 }
 
@@ -279,6 +324,13 @@ func (s *AuthService) resetLoginFailures() {
 //
 // 外层负责失败退避，真正的校验逻辑在 login 中。
 func (s *AuthService) Login(ctx context.Context, password string) error {
+	// 全程持 stateMu：既与 WipeData/LockVault/备份导入互斥（防止擦除后又用旧快照解锁），
+	// 又把并发登录尝试串行化——否则 N 个并发请求会在退避计数写入前同时通过检查，
+	// 同时派生 Argon2id（每个峰值占用数百 MB 内存）造成 OOM，且指数退避形同虚设。
+	s.ensureGates()
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+
 	if remaining := s.loginThrottleRemaining(); remaining > 0 {
 		return apperror.LoginThrottled(int(remaining.Seconds()) + 1)
 	}
@@ -362,6 +414,10 @@ func (s *AuthService) login(ctx context.Context, password string) error {
 
 // LoginFromSync - "connect and restore"
 func (s *AuthService) LoginFromSync(ctx context.Context, serverUrl, username, password string) error {
+	s.ensureGates()
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+
 	if err := validatePasswordLength(password); err != nil {
 		return err
 	}
@@ -451,6 +507,7 @@ func (s *AuthService) LoginFromSync(ctx context.Context, serverUrl, username, pa
 
 	s.client.SetToken(authRes.AccessToken)
 	s.vault.Unlock(masterKey, loginKey)
+	s.resetLoginFailures()
 
 	// 从云端登录后同样切回服务器同步：
 	// 本地可能残留上一个账户/上一次使用 WebDAV 的配置。
@@ -519,8 +576,6 @@ func (s *AuthService) RegisterOnServer(ctx context.Context, serverURL string) er
 		return err
 	}
 
-	s.client.SetToken(authRes.AccessToken)
-
 	// 切换服务器前暂停后台同步，并等待在途同步结束：
 	// 若此时仍有针对旧服务器的同步在跑，它会在下方把 LastSyncTime 写成旧服务器的
 	// 游标（晚于 epoch），导致新服务器上的全量同步被跳过，本地既有数据永不上传。
@@ -529,6 +584,11 @@ func (s *AuthService) RegisterOnServer(ctx context.Context, serverURL string) er
 		resume := s.syncPauser.PauseSync()
 		defer resume()
 	}
+
+	// 必须在暂停同步之后才换 token：若提前 SetToken，仍在向旧服务器同步的请求
+	// 重试时会读到新服务器的 token 并作为 Bearer 发给旧服务器（跨服务器凭据泄漏），
+	// 旧服务器返回 401 时还会把新 token 一并 ClearToken 清掉。
+	s.client.SetToken(authRes.AccessToken)
 
 	epochZero := timeutil.Epoch()
 	err = s.q.UpdateUserServerUrl(ctx, dbgen.UpdateUserServerUrlParams{
@@ -563,6 +623,19 @@ func (s *AuthService) WipeData(ctx context.Context) error {
 	if s.syncPauser != nil {
 		resume := s.syncPauser.PauseSync()
 		defer resume()
+	}
+
+	// 锁顺序：syncGate → stateMu → dataGate → DB 事务（与 Login/LockVault/saveItem 一致）。
+	s.ensureGates()
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+
+	// 先阻止新的条目写入并等待在途保存完成，再执行清库事务：
+	// 否则在事务提交前已 GetMasterKey 的并发 saveItem 会在事务提交后插入一行旧密钥密文，
+	// 造成擦除后仍残留无法解密（甚至会被上传到云端）的孤儿数据。
+	if s.dataGate != nil {
+		s.dataGate.Lock()
+		defer s.dataGate.Unlock()
 	}
 
 	// 先断开所有 SSH 会话和端口转发，确保擦除数据后无活跃远程连接
@@ -603,6 +676,8 @@ func (s *AuthService) WipeData(ctx context.Context) error {
 
 	s.vault.Lock()
 	s.client.ClearToken()
+	// 旧账户累积的失败锁定不能延续到擦除后新建的保险库（否则新密码也会被误拒数分钟）
+	s.resetLoginFailures()
 
 	// 同时清除 WebDAV 凭据：否则登录另一个账户后，同步可能沿用旧地址与
 	// 旧密码去拉取/回写上一账户的数据。
@@ -624,6 +699,16 @@ func (s *AuthService) WipeData(ctx context.Context) error {
 }
 
 func (s *AuthService) LockVault() {
+	// 与 WipeData 一致先拿同步写锁：否则锁定瞬间正在 Authenticate 的在途同步会在
+	// HTTP 返回后重新 SetToken，把有效云端 Token 在锁定期间重新留在内存并继续同步。
+	if s.syncPauser != nil {
+		resume := s.syncPauser.PauseSync()
+		defer resume()
+	}
+
+	s.ensureGates()
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
 	s.vault.Lock()
 	s.client.ClearToken()
 }

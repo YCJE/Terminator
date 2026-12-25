@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -182,6 +183,15 @@ func main() {
 	})
 
 	dbPath := getDbDir(appDir, isDebug)
+	// 预创建并收紧数据库文件权限：SQLite 默认按 0644 建库，在 macOS/Linux 多用户环境
+	// （父目录可遍历时）其他本地用户可直接拷贝库文件与 -wal 离线爆破主口令。
+	// 先创建主库并设为 0600，后续生成的 WAL/journal 也会继承同一权限。
+	if f, err := os.OpenFile(dbPath, os.O_CREATE|os.O_RDWR, 0600); err != nil {
+		log.Fatal(fmt.Errorf("error preparing db file: %w", err))
+	} else {
+		_ = f.Close()
+	}
+	_ = os.Chmod(dbPath, 0600)
 	// 启用 WAL 模式 + busy_timeout，防止并发读写时 "database is locked"
 	db, err := sql.Open("sqlite", dbPath+"?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)")
 	if err != nil {
@@ -247,6 +257,16 @@ func main() {
 	hostService := blob.NewHostService(queries, v)
 	keyService := blob.NewKeyService(queries, v)
 	snippetService := blob.NewSnippetService(queries, v) // 代码片段服务
+
+	// 共享保险库状态锁与数据写入门闩：保证登录/锁定/擦除/备份恢复之间、
+	// 以及它们与并发条目保存之间不会交错破坏 masterKey 与 users 行的一致性。
+	vaultStateMu := &stdSync.Mutex{}
+	vaultDataGate := &stdSync.RWMutex{}
+	authService.SetSharedGates(vaultStateMu, vaultDataGate)
+	hostService.SetDataGate(vaultDataGate)
+	keyService.SetDataGate(vaultDataGate)
+	snippetService.SetDataGate(vaultDataGate)
+
 	updaterService := updater.NewUpdaterService(updateUrl, githubRepo, updaterEmitter)
 	// 备份导出/导入：内容为密文，需原登录口令才能还原
 	backupService := backup.NewBackupService(queries, db, v, client, newWailsFileDialog(app), func() string {
@@ -261,18 +281,22 @@ func main() {
 	// 否则在途同步会把替换前的旧条目推回服务器
 	authService.SetSyncPauser(syncService)
 	backupService.SetSyncPauser(syncService)
+	backupService.SetSharedGates(vaultStateMu, vaultDataGate)
 	// 恢复的是其他账户的备份时，需要清除上一账户遗留的 WebDAV 配置与同步游标
 	backupService.SetSettingsService(settingsService)
 	// 擦除数据除了清空数据库，还要删除磁盘上的敏感残留：
 	// 会话日志可能含用户输入的口令，外部编辑的临时目录存有远端文件副本。
 	authService.SetEphemeralCleaner(func() error {
-		var firstErr error
+		var errs []error
 		if err := ssh.RemoveAllSessionLogs(sshLogDir); err != nil {
 			slog.Warn("failed to remove session logs after wipe", "error", err)
-			firstErr = err
+			errs = append(errs, err)
 		}
-		editorService.CleanupTempFiles()
-		return firstErr
+		if err := editorService.CleanupTempFiles(); err != nil {
+			slog.Warn("failed to clean up editor temp files after wipe", "error", err)
+			errs = append(errs, err)
+		}
+		return errors.Join(errs...)
 	})
 
 	app.RegisterService(application.NewService(authService))
@@ -539,9 +563,11 @@ func getAppDir(isDebug bool) (string, error) {
 
 	appDir := filepath.Join(userDir, AppName)
 
-	if err = os.MkdirAll(appDir, 0755); err != nil {
+	if err = os.MkdirAll(appDir, 0700); err != nil {
 		return "", err
 	}
+	// 收紧已存在目录的权限（早期版本用 0755 创建）：目录内含数据库、settings.json 与日志
+	_ = os.Chmod(appDir, 0700)
 
 	return appDir, nil
 }

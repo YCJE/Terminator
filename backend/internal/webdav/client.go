@@ -4,9 +4,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
+	"strings"
 	"time"
 )
 
@@ -19,6 +22,34 @@ const httpTimeout = 30 * time.Second
 // 成功写入远端，但之后每一轮都读不回来，同步永久失败且用户无法自愈。
 // 上传前同样按该上限校验，至少能在写入时给出明确错误而不是留下不可读的文件。
 const maxResponseBody = 64 * 1024 * 1024
+
+// RedactURL 返回隐藏 userinfo 密码后的 URL 字符串。
+// 用户常把 https://user:pass@host/... 直接填进 WebDAV 地址：错误文本一旦原样包含
+// 该 URL，明文密码就会被写进 terminator.log 并推送到前端日志查看器。
+func RedactURL(raw string) string {
+	if u, err := url.Parse(raw); err == nil {
+		return u.Redacted()
+	}
+	if i := strings.Index(raw, "://"); i >= 0 {
+		rest := raw[i+3:]
+		if at := strings.LastIndex(rest, "@"); at >= 0 {
+			return raw[:i+3] + "***@" + rest[at+1:]
+		}
+	}
+	return raw
+}
+
+// redactErr 对错误文本中出现的原始 URL 做脱敏替换（url.Parse 错误会原样回显 URL）。
+func redactErr(err error, rawURL string) error {
+	if err == nil {
+		return nil
+	}
+	msg := err.Error()
+	if rawURL != "" {
+		msg = strings.ReplaceAll(msg, rawURL, RedactURL(rawURL))
+	}
+	return errors.New(msg)
+}
 
 // newClient 创建一个带超时设置的 HTTP 客户端
 func newClient() *http.Client {
@@ -43,13 +74,13 @@ func GetFile(ctx context.Context, url, username, password string) (data []byte, 
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
-		return nil, "", "", fmt.Errorf("创建 GET 请求失败: %w", err)
+		return nil, "", "", fmt.Errorf("创建 GET 请求失败: %w", redactErr(err, url))
 	}
 	setBasicAuth(req, username, password)
 
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, "", "", fmt.Errorf("WebDAV GET 请求失败: %w", err)
+		return nil, "", "", fmt.Errorf("WebDAV GET 请求失败: %w", redactErr(err, url))
 	}
 	defer func() { _ = resp.Body.Close() }()
 
@@ -101,7 +132,7 @@ func PutFile(ctx context.Context, url, username, password string, data []byte, i
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPut, url, bytes.NewReader(data))
 	if err != nil {
-		return "", fmt.Errorf("创建 PUT 请求失败: %w", err)
+		return "", fmt.Errorf("创建 PUT 请求失败: %w", redactErr(err, url))
 	}
 	setBasicAuth(req, username, password)
 
@@ -114,7 +145,7 @@ func PutFile(ctx context.Context, url, username, password string, data []byte, i
 
 	resp, err := client.Do(req)
 	if err != nil {
-		return "", fmt.Errorf("WebDAV PUT 请求失败: %w", err)
+		return "", fmt.Errorf("WebDAV PUT 请求失败: %w", redactErr(err, url))
 	}
 	defer func() { _ = resp.Body.Close() }()
 	// 读取并丢弃响应体，确保连接可复用
@@ -142,13 +173,13 @@ func DeleteFile(ctx context.Context, url, username, password string) error {
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, url, nil)
 	if err != nil {
-		return fmt.Errorf("创建 DELETE 请求失败: %w", err)
+		return fmt.Errorf("创建 DELETE 请求失败: %w", redactErr(err, url))
 	}
 	setBasicAuth(req, username, password)
 
 	resp, err := client.Do(req)
 	if err != nil {
-		return fmt.Errorf("WebDAV DELETE 请求失败: %w", err)
+		return fmt.Errorf("WebDAV DELETE 请求失败: %w", redactErr(err, url))
 	}
 	defer func() { _ = resp.Body.Close() }()
 	_, _ = io.Copy(io.Discard, resp.Body)
@@ -179,7 +210,7 @@ func TestConnection(ctx context.Context, url, username, password string) error {
 
 	req, err := http.NewRequestWithContext(ctx, "PROPFIND", url, bytes.NewReader([]byte(propfindBody)))
 	if err != nil {
-		return fmt.Errorf("创建 PROPFIND 请求失败: %w", err)
+		return fmt.Errorf("创建 PROPFIND 请求失败: %w", redactErr(err, url))
 	}
 	setBasicAuth(req, username, password)
 
@@ -188,7 +219,7 @@ func TestConnection(ctx context.Context, url, username, password string) error {
 
 	resp, err := client.Do(req)
 	if err != nil {
-		return fmt.Errorf("WebDAV PROPFIND 请求失败: %w", err)
+		return fmt.Errorf("WebDAV PROPFIND 请求失败: %w", redactErr(err, url))
 	}
 	defer func() { _ = resp.Body.Close() }()
 
@@ -221,7 +252,7 @@ type PreconditionFailedError struct {
 }
 
 func (e *PreconditionFailedError) Error() string {
-	return fmt.Sprintf("WebDAV 预条件失败（远端文件已变更）: %s", e.URL)
+	return fmt.Sprintf("WebDAV 预条件失败（远端文件已变更）: %s", RedactURL(e.URL))
 }
 
 // --- PROPFIND 响应解析相关结构体 ---

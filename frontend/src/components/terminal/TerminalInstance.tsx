@@ -928,11 +928,26 @@ export function TerminalInstance({sessionId, isVisible, isFocused, config, sessi
 
         const onDataDisposable = term.onData((data) => {
             if (!isReadyRef.current) return;
-            // ZMODEM 传输期间键盘输入会破坏协议字节流：仅允许 Esc/Ctrl-C 中止，
-            // 其余按键直接丢弃，传输结束后自动恢复输入。
-            if (zmodemBridgeRef.current?.isActive()) {
-                if (data === "\x1b" || data === "\x03") zmodemBridgeRef.current.abort();
-                return;
+            // ZMODEM 文件传输期间键盘输入会破坏协议字节流：Esc 本地中止，Ctrl+C 同时中止协议并下发 \x03。
+            // 但仅匹配到 ZRQINIT 尚未见文件要约时（可能是 cat 日志误判），不能吞掉用户按键：
+            // 本地静默释放会话后照常把按键发给远端，保证 shell 键盘不失灵、Ctrl+C 能中断 top/进程。
+            const zmodemBridge = zmodemBridgeRef.current;
+            if (zmodemBridge?.isActive()) {
+                if (!zmodemBridge.isFileTransferring()) {
+                    if (data === "\x1b") {
+                        zmodemBridge.releaseSessionLocally();
+                        return;
+                    }
+                    zmodemBridge.releaseSessionLocally();
+                } else if (data === "\x1b") {
+                    zmodemBridge.abort();
+                    return;
+                } else if (data === "\x03") {
+                    zmodemBridge.abort();
+                    // 不 return：继续向下把 \x03 发给远端，确保远端 sz/top 收到 SIGINT
+                } else {
+                    return;
+                }
             }
             // 先更新本地输入行：命令行补全依赖它来计算建议
             trackCommandInput(data);
@@ -1171,17 +1186,20 @@ export function TerminalInstance({sessionId, isVisible, isFocused, config, sessi
         const unsubscribe = Events.On(AppEvent.SshData, (event) => {
             const data = event?.data as { id?: string; data?: string } | null;
             if (!data || data.id !== sessionId) return;
+            let rawBytes: Uint8Array;
             try {
-                const rawBytes = decodeBase64ToUint8Array(data.data || "");
-                const bridge = zmodemBridgeRef.current;
-                if (bridge) {
-                    // Sentry 检测到 ZMODEM 头后接管字节流，其余数据交给 writeOutput
-                    bridge.consume(rawBytes);
-                } else {
-                    writeOutput(rawBytes);
-                }
+                rawBytes = decodeBase64ToUint8Array(data.data || "");
             } catch {
-                // base64 解码失败时忽略该数据包
+                // 只忽略真正的 base64 解码失败；协议层异常由 ZmodemBridge 内部自行捕获、
+                // 清理会话并把残留字节写回终端，不再在这里静默吞掉导致键盘卡死。
+                return;
+            }
+            const bridge = zmodemBridgeRef.current;
+            if (bridge) {
+                // Sentry 检测到 ZMODEM 头后接管字节流，其余数据交给 writeOutput
+                bridge.consume(rawBytes);
+            } else {
+                writeOutput(rawBytes);
             }
         });
 

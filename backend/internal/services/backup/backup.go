@@ -118,6 +118,25 @@ type BackupService struct {
 	pending *backupPayload
 	// importing 标记导入进行中，阻止并发重入导致的两次整体替换交错
 	importing bool
+
+	// stateMu / dataGate 与 AuthService、blob 写入路径共享：
+	// 导入备份同样重写 users 并 Unlock 新 masterKey，必须与在途 Login、
+	// LockVault、WipeData 以及并发 saveItem 互斥。
+	// 锁顺序与 AuthService 一致：syncGate → stateMu → dataGate → DB 事务。
+	stateOnce sync.Once
+	stateMu   *sync.Mutex
+	dataGate  *sync.RWMutex
+}
+
+func (s *BackupService) ensureGates() {
+	s.stateOnce.Do(func() {
+		if s.stateMu == nil {
+			s.stateMu = &sync.Mutex{}
+		}
+		if s.dataGate == nil {
+			s.dataGate = &sync.RWMutex{}
+		}
+	})
 }
 
 func NewBackupService(
@@ -128,12 +147,27 @@ func NewBackupService(
 	dialog FileDialog,
 	version func() string) *BackupService {
 	return &BackupService{
-		q:       q,
-		db:      db,
-		vault:   v,
-		client:  client,
-		dialog:  dialog,
-		version: version,
+		q:        q,
+		db:       db,
+		vault:    v,
+		client:   client,
+		dialog:   dialog,
+		version:  version,
+		stateMu:  &sync.Mutex{},
+		dataGate: &sync.RWMutex{},
+	}
+}
+
+// SetSharedGates 注入与 AuthService、blob 写入共享的状态锁和数据写入门闩。
+//
+//wails:ignore 仅由后端装配（main.go）调用，参数无法 JSON 序列化
+func (s *BackupService) SetSharedGates(stateMu *sync.Mutex, dataGate *sync.RWMutex) {
+	s.ensureGates()
+	if stateMu != nil {
+		s.stateMu = stateMu
+	}
+	if dataGate != nil {
+		s.dataGate = dataGate
 	}
 }
 
@@ -369,6 +403,13 @@ func (s *BackupService) ImportBackup(ctx context.Context, password string) error
 		defer resume()
 	}
 
+	// 与在途 Login / LockVault / WipeData / saveItem 互斥，防止导入后被旧快照覆盖解锁或写入残留密文
+	s.ensureGates()
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	s.dataGate.Lock()
+	defer s.dataGate.Unlock()
+
 	// 主机列表将被整体替换，先断开所有 SSH 会话与端口转发
 	if s.sshDisconn != nil {
 		func() {
@@ -528,9 +569,14 @@ func readBackupFile(path string) (*backupPayload, error) {
 			return nil, apperror.Validation(fmt.Sprintf("备份中存在重复条目 %q，无法恢复", b.ID))
 		}
 		seen[b.ID] = struct{}{}
-		if _, err := timeutil.Parse(b.UpdatedAt); err != nil {
+		parsedTime, err := timeutil.Parse(b.UpdatedAt)
+		if err != nil {
 			return nil, apperror.Validation(fmt.Sprintf("备份中的条目 %q 时间戳无效，无法恢复", b.ID))
 		}
+		// updated_at 以 TEXT 做字典序比较（updated_at > ? / excluded.updated_at > ...），
+		// 必须统一为定长 UTC 格式：若原文是 "+08:00" 偏移或可变小数（".5Z"），
+		// 落库后字典序与时间序错位，会导致更新的远端副本被 UpsertBlobIfNewer 静默丢弃。
+		payload.Blobs[i].UpdatedAt = timeutil.Format(parsedTime)
 		if !b.IsDeleted && b.Blob == "" {
 			return nil, apperror.Validation(fmt.Sprintf("备份中的条目 %q 缺少密文内容，无法恢复", b.ID))
 		}

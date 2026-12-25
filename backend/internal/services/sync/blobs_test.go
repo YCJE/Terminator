@@ -3,14 +3,19 @@ package sync
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
 	_ "modernc.org/sqlite"
 
+	"terminator-desktop/backend/internal/api"
 	"terminator-desktop/backend/internal/dbgen"
 	"terminator-desktop/backend/internal/migration"
 	"terminator-desktop/backend/internal/timeutil"
+	"terminator-desktop/backend/internal/vault"
 )
 
 // newTestDB 创建带完整迁移的内存数据库。
@@ -205,5 +210,135 @@ func TestConflictResolutionTimeStrictlyNewer(t *testing.T) {
 	}
 	if time.Since(gotTime) > time.Minute {
 		t.Errorf("非法输入时未回退到当前时间: %s", got)
+	}
+}
+
+type noopSyncEmitter struct{}
+
+func (noopSyncEmitter) EmitStatus(SyncStatus)   {}
+func (noopSyncEmitter) EmitUpdatesAvailable()   {}
+func (noopSyncEmitter) EmitSyncError(err error) {}
+
+// 服务器时钟大幅领先本地时，进程重启后的首轮同步必须把重启前尚未推送的本地修改推上去
+// （旧逻辑按服务器游标回退 2 秒取下界，会永久漏掉这些本地修改）。
+func TestFirstSyncAfterRestartPushesLocalChangesOlderThanServerCursor(t *testing.T) {
+	ctx := context.Background()
+	db := newTestDB(t)
+	q := dbgen.New(db)
+
+	pushedIDsCh := make(chan []string, 4)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/auth/login":
+			_ = json.NewEncoder(w).Encode(api.AuthResponse{AccessToken: "access-tok"})
+		case "/sync":
+			var req api.SyncRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			ids := make([]string, 0, len(req.Blobs))
+			for _, b := range req.Blobs {
+				ids = append(ids, b.ID)
+			}
+			pushedIDsCh <- ids
+			_ = json.NewEncoder(w).Encode(api.SyncResponse{
+				Blobs:    []api.EncryptedBlob{},
+				SyncTime: api.Timestamp(time.Now().UTC()),
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	// 服务端游标比本地当前时间晚 10 分钟（服务器时钟快）
+	serverCursor := timeutil.Format(time.Now().Add(10 * time.Minute))
+	if err := q.CreateUser(ctx, dbgen.CreateUserParams{
+		ID:                 "u1",
+		Username:           "alice",
+		KeySalt:            "salt",
+		AuthSalt:           sql.NullString{String: "auth-salt", Valid: true},
+		EncryptedMasterKey: "emk",
+		ServerUrl:          sql.NullString{String: srv.URL, Valid: true},
+		LastSyncTime:       sql.NullString{String: serverCursor, Valid: true},
+	}); err != nil {
+		t.Fatalf("创建用户失败: %v", err)
+	}
+
+	// 本地条目是 1 分钟前修改的：早于服务器游标，也早于本地 now-2s
+	localUpdatedAt := timeutil.Format(time.Now().Add(-time.Minute))
+	if err := q.UpsertBlob(ctx, dbgen.UpsertBlobParams{
+		ID: "local-unsynced-blob", Blob: "cipher-text", UpdatedAt: localUpdatedAt, IsDeleted: false,
+	}); err != nil {
+		t.Fatalf("写入本地条目失败: %v", err)
+	}
+
+	v := vault.New()
+	v.Unlock(make([]byte, 32), make([]byte, 32))
+	svc := NewSyncService(q, db, api.NewClient(), v, noopSyncEmitter{}, nil, nil)
+
+	if err := svc.Sync(ctx); err != nil {
+		t.Fatalf("首轮同步失败: %v", err)
+	}
+
+	select {
+	case ids := <-pushedIDsCh:
+		found := false
+		for _, id := range ids {
+			if id == "local-unsynced-blob" {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("首轮同步漏推了早于服务器游标的本地修改，上传 IDs = %v", ids)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("服务端未收到 /sync 请求")
+	}
+}
+
+// 若在 HTTP 登录请求在途期间保险库被锁定（例如用户点了锁屏），Authenticate 返回后绝不能把新 Token 写回内存。
+func TestSyncAuthenticateDoesNotSetTokenIfVaultLockedInFlight(t *testing.T) {
+	ctx := context.Background()
+	db := newTestDB(t)
+	q := dbgen.New(db)
+
+	v := vault.New()
+	v.Unlock(make([]byte, 32), make([]byte, 32))
+	client := api.NewClient()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// 模拟响应返回途中用户锁屏：vault 已锁定
+		v.Lock()
+		_ = json.NewEncoder(w).Encode(api.AuthResponse{AccessToken: "should-not-be-kept"})
+	}))
+	defer srv.Close()
+
+	if err := q.CreateUser(ctx, dbgen.CreateUserParams{
+		ID:                 "u1",
+		Username:           "alice",
+		KeySalt:            "salt",
+		AuthSalt:           sql.NullString{String: "auth-salt", Valid: true},
+		EncryptedMasterKey: "emk",
+		ServerUrl:          sql.NullString{String: srv.URL, Valid: true},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	svc := NewSyncService(q, db, client, v, noopSyncEmitter{}, nil, nil)
+	err := svc.Authenticate(ctx)
+	if err != ErrUnauthenticated {
+		t.Fatalf("锁库后应返回 ErrUnauthenticated，实际 %v", err)
+	}
+	// 通过一次受保护请求验证内存 token 未残留：若 SetToken 执行过，则服务端会收到 Bearer；
+	// 这里直接复用登录测试校验逻辑——发一次请求看是否带 Authorization 头。
+	var gotAuth string
+	srv2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth = r.Header.Get("Authorization")
+		_ = json.NewEncoder(w).Encode(api.AuthResponse{AccessToken: "x"})
+	}))
+	defer srv2.Close()
+	_, _ = client.Login(ctx, srv2.URL, &api.LoginRequest{Username: "a", LoginKey: "b"})
+	if gotAuth != "" {
+		t.Fatalf("锁库后内存中不应残留 AccessToken，实际后续请求携带 %q", gotAuth)
 	}
 }

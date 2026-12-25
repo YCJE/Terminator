@@ -341,9 +341,13 @@ const TransferRow = memo(function TransferRow({ item, onRetry }: { item: Transfe
                     className="shrink-0 opacity-0 group-hover:opacity-100"
                     onClick={() => {
                         // 排队中的任务（含刚点续传、仍在等待槽位的 paused 条目）
-                        // 被移除时，同步清掉调度队列里的条目，避免它稍后仍被启动
+                        // 被移除时，同步清掉调度队列里的条目，避免它稍后仍被启动；
+                        // 若刚好被调度器取出开始执行（返回 false），必须回退到后端
+                        // 取消接口：否则卡片被删掉后传输仍在后台继续写入目标路径。
                         if (item.status === "queued" || item.status === "paused") {
-                            cancelScheduledTransfer(item.sessionId, item.id);
+                            if (!cancelScheduledTransfer(item.sessionId, item.id)) {
+                                SftpService.CancelTransfer(item.id).catch(() => {});
+                            }
                         }
                         removeTransfer(item.id);
                     }}

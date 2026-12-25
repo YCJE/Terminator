@@ -3,7 +3,9 @@ package ssh
 import (
 	"crypto/ed25519"
 	"crypto/rand"
+	"net"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -235,5 +237,116 @@ func TestTruncatePromptTextKeepsUTF8(t *testing.T) {
 	}
 	if len(got) >= 7 {
 		t.Fatalf("截断长度 %d 应小于 7", len(got))
+	}
+}
+
+// 并发触发同一会话的多个交互式问答时，requestID 必须唯一且互不覆盖 waiter。
+func TestKeyboardInteractiveConcurrentRequestIDsAreUnique(t *testing.T) {
+	const n = 40
+	prompter := &fakeAuthPrompter{requests: make(chan AuthPromptRequest, n)}
+	svc := newAuthTestService(prompter)
+	challenge := svc.keyboardInteractiveChallenge(&SSHConnectionConfig{
+		ID: "s1", Host: "h", Username: "u",
+	})
+
+	var wg sync.WaitGroup
+	errs := make(chan error, n)
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, err := challenge("u", "", []string{"OTP:"}, []bool{false})
+			if err == nil || !strings.Contains(err.Error(), "取消") {
+				errs <- err
+			}
+		}()
+	}
+
+	seen := make(map[string]bool, n)
+	for i := 0; i < n; i++ {
+		select {
+		case req := <-prompter.requests:
+			if seen[req.RequestID] {
+				t.Fatalf("并发问答出现重复 RequestID: %s", req.RequestID)
+			}
+			seen[req.RequestID] = true
+			// 立即取消该条问答：若 ID 碰撞，被取消的其实是另一条请求
+			_ = svc.CancelAuthPrompt(req.RequestID)
+		case <-time.After(3 * time.Second):
+			t.Fatalf("只收到 %d 条问答请求，期望 %d", i, n)
+		}
+	}
+
+	done := make(chan struct{})
+	go func() { wg.Wait(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("部分问答请求未被各自取消唤醒（waiter 被覆盖丢失）")
+	}
+	close(errs)
+	for err := range errs {
+		t.Errorf("问答取消结果异常: %v", err)
+	}
+}
+
+// recordingDeadlineConn 记录 SetDeadline 写入的时间点。
+type recordingDeadlineConn struct {
+	net.Conn
+	mu        sync.Mutex
+	lastWrite time.Time
+}
+
+func (c *recordingDeadlineConn) SetDeadline(t time.Time) error {
+	c.mu.Lock()
+	if !t.IsZero() {
+		c.lastWrite = t
+	}
+	c.mu.Unlock()
+	if c.Conn != nil {
+		return c.Conn.SetDeadline(t)
+	}
+	return nil
+}
+
+func (c *recordingDeadlineConn) lastDeadline() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.lastWrite
+}
+
+// 用户填写 OTP 期间必须把底层连接 deadline 顺延到问答超时之后，否则超过初始 15s 后写回立即 i/o timeout。
+func TestKeyboardInteractiveExtendsConnDeadline(t *testing.T) {
+	origTimeout := authPromptTimeout
+	authPromptTimeout = 2 * time.Second
+	defer func() { authPromptTimeout = origTimeout }()
+
+	prompter := &fakeAuthPrompter{requests: make(chan AuthPromptRequest, 1)}
+	svc := newAuthTestService(prompter)
+	pipeA, pipeB := net.Pipe()
+	defer pipeA.Close()
+	defer pipeB.Close()
+	rec := &recordingDeadlineConn{Conn: pipeA}
+	ext := &connDeadlineExtender{}
+	ext.bind(rec)
+
+	challenge := svc.keyboardInteractiveChallenge(&SSHConnectionConfig{
+		ID: "s1", Host: "h", Username: "u",
+	}, ext)
+
+	done := make(chan struct{})
+	go func() {
+		_, _ = challenge("u", "", []string{"OTP:"}, []bool{false})
+		close(done)
+	}()
+
+	req := <-prompter.requests
+	_ = svc.CancelAuthPrompt(req.RequestID)
+	<-done
+
+	deadline := rec.lastDeadline()
+	minExpected := time.Now().Add(authPromptTimeout + 10*time.Second)
+	if deadline.Before(minExpected) {
+		t.Fatalf("问答期间底层 deadline 未顺延：当前记录 %s，至少应晚于 %s", deadline, minExpected)
 	}
 }

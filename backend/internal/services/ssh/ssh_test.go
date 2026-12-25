@@ -3,12 +3,17 @@ package ssh
 import (
 	"crypto/ed25519"
 	"crypto/rand"
+	"encoding/binary"
 	"encoding/pem"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"golang.org/x/crypto/ssh"
 )
@@ -339,7 +344,7 @@ func TestStartLocalForwardBindsLoopbackByDefault(t *testing.T) {
 		RemoteHost: "127.0.0.1", RemotePort: 8080,
 	}
 
-	if err := svc.startLocalForward(spec, nil); err != nil {
+	if err := svc.startLocalForward(spec, nil, nil); err != nil {
 		t.Fatalf("建立本地转发失败: %v", err)
 	}
 
@@ -372,7 +377,7 @@ func TestStartLocalForwardDuplicateIDKeepsExisting(t *testing.T) {
 		LocalHost: "127.0.0.1", LocalPort: 0,
 		RemoteHost: "127.0.0.1", RemotePort: 8080,
 	}
-	if err := svc.startLocalForward(spec, nil); err == nil {
+	if err := svc.startLocalForward(spec, nil, nil); err == nil {
 		t.Fatal("重复的转发 ID 应返回错误")
 	}
 
@@ -470,5 +475,491 @@ func TestDisconnectCancelsAllInFlightAttempts(t *testing.T) {
 	svc.connecting["s1"][9] = struct{}{}
 	if _, ok := svc.cancelled[9]; ok {
 		t.Error("断开之后才开始的新尝试不应被取消")
+	}
+}
+
+type noopSSHEmitter struct{}
+
+func (noopSSHEmitter) EmitData(string, []byte) {}
+func (noopSSHEmitter) EmitClosed(string)       {}
+
+// dropWritesConn 模拟对端 TCP 黑洞：所有服务端写出的 SSH 报文被静默丢弃（返回写成功），
+// 因此客户端既收不到命令响应，也收不到对 CHANNEL_CLOSE 的自动回包。
+type dropWritesConn struct {
+	net.Conn
+	drop *atomic.Bool
+}
+
+func (d *dropWritesConn) Write(p []byte) (int, error) {
+	if d.drop.Load() {
+		return len(p), nil
+	}
+	return d.Conn.Write(p)
+}
+
+// startLocalTestSSHServer 在回环地址起一个最小 SSH 服务端并返回已认证的客户端。
+func startLocalTestSSHServer(t *testing.T, wrap func(net.Conn) net.Conn, onSession func(ch ssh.Channel, reqs <-chan *ssh.Request)) *ssh.Client {
+	t.Helper()
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("监听失败: %v", err)
+	}
+
+	_, hostPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("生成主机密钥失败: %v", err)
+	}
+	signer, err := ssh.NewSignerFromKey(hostPriv)
+	if err != nil {
+		t.Fatalf("构造主机签名器失败: %v", err)
+	}
+	cfg := &ssh.ServerConfig{NoClientAuth: true}
+	cfg.AddHostKey(signer)
+
+	var (
+		wg          sync.WaitGroup
+		mu          sync.Mutex
+		serverConns []net.Conn
+	)
+	t.Cleanup(func() {
+		_ = ln.Close()
+		mu.Lock()
+		for _, c := range serverConns {
+			_ = c.Close()
+		}
+		mu.Unlock()
+		wg.Wait()
+	})
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			raw, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			var tcp net.Conn = raw
+			if wrap != nil {
+				tcp = wrap(raw)
+			}
+			mu.Lock()
+			serverConns = append(serverConns, tcp)
+			mu.Unlock()
+
+			wg.Add(1)
+			go func(conn net.Conn) {
+				defer wg.Done()
+				srv, chans, reqs, err := ssh.NewServerConn(conn, cfg)
+				if err != nil {
+					_ = conn.Close()
+					return
+				}
+				defer srv.Close()
+				go ssh.DiscardRequests(reqs)
+				for nc := range chans {
+					if nc.ChannelType() != "session" {
+						_ = nc.Reject(ssh.UnknownChannelType, "unsupported")
+						continue
+					}
+					ch, chReqs, err := nc.Accept()
+					if err != nil {
+						continue
+					}
+					if onSession != nil {
+						wg.Add(1)
+						go func(ch ssh.Channel, chReqs <-chan *ssh.Request) {
+							defer wg.Done()
+							onSession(ch, chReqs)
+						}(ch, chReqs)
+					}
+				}
+			}(tcp)
+		}
+	}()
+
+	client, err := ssh.Dial("tcp", ln.Addr().String(), &ssh.ClientConfig{
+		User:            "tester",
+		HostKeyCallback: ssh.InsecureIgnoreHostKey(),
+		Timeout:         3 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("SSH 客户端连接失败: %v", err)
+	}
+	t.Cleanup(func() { _ = client.Close() })
+	return client
+}
+
+// 黑洞连接：session.Close() 只发 CHANNEL_CLOSE 不会本地关闭通道，ExecCommandLimited 必须在超时后
+// 经宽限期主动关闭底层 TCP 返回，而不是永久挂起。
+func TestExecCommandLimitedBlackholeReturnsAndClosesTCP(t *testing.T) {
+	var dropFlag atomic.Bool
+
+	client := startLocalTestSSHServer(t, func(c net.Conn) net.Conn {
+		return &dropWritesConn{Conn: c, drop: &dropFlag}
+	}, func(ch ssh.Channel, reqs <-chan *ssh.Request) {
+		defer ch.Close()
+		for req := range reqs {
+			if req.Type == "exec" {
+				_ = req.Reply(true, nil)
+			}
+		}
+	})
+	dropFlag.Store(true)
+
+	origGrace := execSessionCloseGrace
+	execSessionCloseGrace = 200 * time.Millisecond
+	defer func() { execSessionCloseGrace = origGrace }()
+
+	svc := NewSshService(noopSSHEmitter{}, "")
+	cfg := &SSHConnectionConfig{ID: "s1", Host: "127.0.0.1", Port: 2222, Username: "tester"}
+	svc.sessions["s1"] = &activeSession{client: client, connConfig: cfg}
+	svc.connPoolMu.Lock()
+	svc.connPool[connKey(cfg)] = &pooledConn{client: client, refCount: 1}
+	svc.connPoolMu.Unlock()
+
+	type result struct {
+		err error
+	}
+	resCh := make(chan result, 1)
+	start := time.Now()
+	go func() {
+		_, err := svc.ExecCommandLimited("s1", "sleep 999", 150*time.Millisecond, 1024)
+		resCh <- result{err: err}
+	}()
+
+	select {
+	case r := <-resCh:
+		elapsed := time.Since(start)
+		if r.err == nil {
+			t.Fatal("黑洞超时必须返回非空错误")
+		}
+		if elapsed > 3*time.Second {
+			t.Fatalf("黑洞超时返回过慢：%s", elapsed)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("黑洞连接下 ExecCommandLimited 未能按超时返回（仍被 session.Run 卡死）")
+	}
+
+	// 底层共享 TCP 已被关闭，坏连接也已从连接池摘除
+	probe, err := client.NewSession()
+	if err == nil {
+		_ = probe.Close()
+		t.Fatal("黑洞判定后底层 client TCP 应当已被关闭")
+	}
+	svc.connPoolMu.Lock()
+	_, stillPooled := svc.connPool[connKey(cfg)]
+	svc.connPoolMu.Unlock()
+	if stillPooled {
+		t.Fatal("黑洞坏连接不应继续留在连接池中供新会话复用")
+	}
+}
+
+// 正常慢命令超时：session.Close 后 sshd 正常关闭通道时，不应把同一池化 client 的健康连接一起关掉。
+func TestExecCommandLimitedSlowCommandKeepsSharedClientAlive(t *testing.T) {
+	var calls atomic.Int32
+	client := startLocalTestSSHServer(t, nil, func(ch ssh.Channel, reqs <-chan *ssh.Request) {
+		defer ch.Close()
+		for req := range reqs {
+			if req.Type != "exec" {
+				_ = req.Reply(false, nil)
+				continue
+			}
+			_ = req.Reply(true, nil)
+			if calls.Add(1) == 1 {
+				// 第一条命令长时间不退出（客户端超时后会发 CHANNEL_CLOSE）
+				continue
+			}
+			_, _ = ch.Write([]byte("ok"))
+			_, _ = ch.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{Status: 0}))
+			return
+		}
+	})
+
+	origGrace := execSessionCloseGrace
+	execSessionCloseGrace = 2 * time.Second
+	defer func() { execSessionCloseGrace = origGrace }()
+
+	svc := NewSshService(noopSSHEmitter{}, "")
+	svc.sessions["s1"] = &activeSession{client: client, connConfig: &SSHConnectionConfig{ID: "s1", Host: "127.0.0.1", Port: 22, Username: "u"}}
+
+	_, err := svc.ExecCommandLimited("s1", "sleep 5", 100*time.Millisecond, 1024)
+	if err == nil {
+		t.Fatal("慢命令超时预期返回错误")
+	}
+
+	// 第二次短命令在同一 client 上应正常成功
+	out, err := svc.ExecCommandLimited("s1", "true", 2*time.Second, 1024)
+	if err != nil || out != "ok" {
+		t.Fatalf("共享连接在单次命令超时后应继续可用，实际 out=%q err=%v", out, err)
+	}
+}
+
+// SFTP 子系统被拒绝时必须关闭底层 SSH channel，不能在共享连接上遗留半开通道。
+func TestNewSFTPClientOnSessionFailureClosesChannel(t *testing.T) {
+	chanClosed := make(chan struct{}, 1)
+	client := startLocalTestSSHServer(t, nil, func(ch ssh.Channel, reqs <-chan *ssh.Request) {
+		defer close(chanClosed)
+		defer ch.Close()
+		for req := range reqs {
+			if req.Type == "subsystem" {
+				_ = req.Reply(false, nil)
+			}
+		}
+	})
+
+	_, err := newSFTPClientOnSession(client)
+	if err == nil {
+		t.Fatal("服务端拒绝 sftp 子系统时预期返回错误")
+	}
+
+	select {
+	case <-chanClosed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("SFTP 创建失败后服务端 SSH channel 未收到关闭（通道泄漏）")
+	}
+}
+
+// 模拟最小 SFTP VERSION 握手，验证返回的 client.Close() 会同时关闭底层 SSH session 通道。
+func TestNewSFTPClientOnSessionCloseClosesSession(t *testing.T) {
+	chanClosed := make(chan struct{}, 1)
+	client := startLocalTestSSHServer(t, nil, func(ch ssh.Channel, reqs <-chan *ssh.Request) {
+		defer close(chanClosed)
+		defer ch.Close()
+
+		go func() {
+			for {
+				var hdr [4]byte
+				if _, err := io.ReadFull(ch, hdr[:]); err != nil {
+					return
+				}
+				n := binary.BigEndian.Uint32(hdr[:])
+				if n == 0 || n > 1<<20 {
+					return
+				}
+				buf := make([]byte, n)
+				if _, err := io.ReadFull(ch, buf); err != nil {
+					return
+				}
+				if len(buf) >= 1 && buf[0] == 1 { // SSH_FXP_INIT -> SSH_FXP_VERSION(3)
+					_, _ = ch.Write([]byte{0, 0, 0, 5, 2, 0, 0, 0, 3})
+				}
+			}
+		}()
+
+		for req := range reqs {
+			if req.Type == "subsystem" {
+				_ = req.Reply(true, nil)
+			}
+		}
+	})
+
+	c, err := newSFTPClientOnSession(client)
+	if err != nil {
+		t.Fatalf("创建 SFTP 客户端失败: %v", err)
+	}
+
+	done := make(chan struct{})
+	go func() { _ = c.Close(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("sftp.Client.Close 未能返回")
+	}
+
+	select {
+	case <-chanClosed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("关闭 sftp.Client 后底层 SSH session 通道仍残留未关闭")
+	}
+}
+
+// DisconnectAll 必须把尚在连接中的尝试标记取消，避免擦除/锁库后注册成孤儿连接。
+func TestDisconnectAllCancelsConnectingAttempts(t *testing.T) {
+	svc := NewSshService(noopSSHEmitter{}, "")
+	svc.connecting["a"] = map[uint64]struct{}{10: {}, 11: {}}
+	svc.connecting["b"] = map[uint64]struct{}{12: {}}
+
+	svc.DisconnectAll()
+
+	for _, gen := range []uint64{10, 11, 12} {
+		if _, ok := svc.cancelled[gen]; !ok {
+			t.Fatalf("在途连接序号 %d 未被 DisconnectAll 标记取消", gen)
+		}
+	}
+	if _, ok := svc.cancelled[13]; ok {
+		t.Fatal("不在 connecting 中的序号不应被标记")
+	}
+}
+
+// 端口转发生命周期校验按会话实例而非 *ssh.Client 指针，防止重连复用池化 client 时旧转发逃逸。
+func TestForwardSessionCurrentChecksInstanceNotJustClient(t *testing.T) {
+	sharedClient := &ssh.Client{}
+	oldActive := &activeSession{client: sharedClient}
+	newActive := &activeSession{client: sharedClient}
+
+	svc := newTestSshService()
+	svc.sessions["s1"] = newActive
+
+	if svc.forwardSessionCurrent("s1", oldActive) {
+		t.Fatal("同 client 指针但旧会话实例已被替换时，旧 AddPortForward 不应被视为当前会话")
+	}
+	if !svc.forwardSessionCurrent("s1", newActive) {
+		t.Fatal("当前会话实例应通过校验")
+	}
+
+	l1, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l1.Close()
+	l2, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l2.Close()
+
+	svc.forwards["f1"] = l1
+	svc.sessionForwards["s1"] = []string{"f1"}
+	// 传入不属于自己的 listener：只关自己的 l2，不删除 f1 -> l1 的映射
+	svc.removeOwnedPortForward("f1", l2, "s1")
+	if svc.forwards["f1"] != l1 {
+		t.Fatal("removeOwnedPortForward 不应移除属于他人的 listener")
+	}
+	svc.removeOwnedPortForward("f1", l1, "s1")
+	if _, ok := svc.forwards["f1"]; ok {
+		t.Fatal("所有者移除自己的转发应成功")
+	}
+}
+
+type fakeCloserCounter struct{ closed atomic.Int32 }
+
+func (c *fakeCloserCounter) Close() error {
+	c.closed.Add(1)
+	return nil
+}
+
+// B9：HandleChannelOpen 在 client 生命周期内不可注销；会话引用归零时不得关闭共享 agent 连接
+// 或删除 agentForwards 表项（否则后续会话要么重复注册报 already have handler，要么用到已关闭的 agent 连接）。
+func TestAgentForwardLeaseCloseKeepsRegistrationForClientLifetime(t *testing.T) {
+	svc := NewSshService(noopSSHEmitter{}, "")
+	client := &ssh.Client{}
+	cc := &fakeCloserCounter{}
+	st := &agentForwardState{closer: cc, refs: 2}
+	svc.agentForwards[client] = st
+
+	l1 := &agentForwardLease{svc: svc, client: client, state: st}
+	_ = l1.Close()
+	_ = l1.Close() // once 保证重复 Close 幂等
+	if st.refs != 1 {
+		t.Fatalf("重复 Close 同一 lease 不应重复递减，refs=%d", st.refs)
+	}
+
+	l2 := &agentForwardLease{svc: svc, client: client, state: st}
+	_ = l2.Close()
+	if st.refs != 0 {
+		t.Fatalf("两个 lease 均关闭后 refs 应为 0，实际 %d", st.refs)
+	}
+	if _, ok := svc.agentForwards[client]; !ok {
+		t.Fatal("agentForwards 在 client 存活期间不应因 refs 归零被删除")
+	}
+	if cc.closed.Load() != 0 {
+		t.Fatal("引用归零不得关闭共享 agent 连接（client 后续会话仍需复用）")
+	}
+}
+
+type closedCountingEmitter struct {
+	closedCount atomic.Int32
+}
+
+func (e *closedCountingEmitter) EmitData(string, []byte) {}
+func (e *closedCountingEmitter) EmitClosed(string) {
+	e.closedCount.Add(1)
+}
+
+// B4：旧连接尝试被取消后晚到注册点，不能误删已有转发、不能向前端发送误导性的 EmitClosed。
+func TestCancelledConnectDoesNotDetachForwardsOrEmitClosed(t *testing.T) {
+	shellReached := make(chan struct{}, 1)
+	releaseShell := make(chan struct{})
+
+	rawClient := startLocalTestSSHServer(t, nil, func(ch ssh.Channel, reqs <-chan *ssh.Request) {
+		defer ch.Close()
+		for req := range reqs {
+			switch req.Type {
+			case "pty-req":
+				_ = req.Reply(true, nil)
+			case "shell":
+				select {
+				case shellReached <- struct{}{}:
+				default:
+				}
+				<-releaseShell
+				_ = req.Reply(true, nil)
+			default:
+				_ = req.Reply(false, nil)
+			}
+		}
+	})
+	_ = rawClient.Close() // 用我们自己的 SshService 去拨号，复用它的监听地址
+
+	// 上面 startLocalTestSSHServer 的 client 已关，但监听与 server 回调仍可用于新连接（cleanup 时才关 listener）
+	port := rawClient.RemoteAddr().(*net.TCPAddr).Port
+
+	emitter := &closedCountingEmitter{}
+	svc := NewSshService(emitter, "")
+	svc.knownHostsPath = filepath.Join(t.TempDir(), "known_hosts")
+
+	// 预先存在一个与旧会话无关的端口转发记录
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	svc.forwards["fwd-existing"] = l
+	svc.sessionForwards["s1"] = []string{"fwd-existing"}
+
+	cfg := &SSHConnectionConfig{
+		ID: "s1", Host: "127.0.0.1", Port: port, Username: "tester",
+		ConnectTimeout: 5,
+	}
+
+	connectErr := make(chan error, 1)
+	go func() { connectErr <- svc.Connect(cfg) }()
+
+	select {
+	case <-shellReached:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Connect 未在预期时间内到达 shell 阶段")
+	}
+
+	// shell 请求尚未返回：此时用户关闭标签 -> Disconnect 标记本次在途尝试为 cancelled
+	svc.Disconnect("s1")
+	close(releaseShell)
+
+	select {
+	case err := <-connectErr:
+		if err == nil {
+			t.Fatal("被取消的旧尝试应返回错误而不是成功注册")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Connect 未及时返回")
+	}
+
+	svc.mu.RLock()
+	_, registered := svc.sessions["s1"]
+	svc.mu.RUnlock()
+	if registered {
+		t.Fatal("被取消的会话不应注册进 s.sessions")
+	}
+
+	svc.forwardsMu.Lock()
+	_, forwardAlive := svc.forwards["fwd-existing"]
+	svc.forwardsMu.Unlock()
+	if !forwardAlive {
+		t.Fatal("被取消的旧尝试不应误删现有的端口转发监听器")
+	}
+	if got := emitter.closedCount.Load(); got != 0 {
+		t.Fatalf("被取消的旧尝试不应发射 EmitClosed（避免误标新会话断开），实际发射 %d 次", got)
 	}
 }

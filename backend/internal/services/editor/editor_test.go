@@ -4,7 +4,9 @@ import (
 	"errors"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -265,5 +267,121 @@ func TestUploadBackReportsWriteError(t *testing.T) {
 	}
 	if !strings.Contains(emitter.events[0].errMsg, "网络中断") {
 		t.Errorf("失败原因应包含原始错误，实际 %q", emitter.events[0].errMsg)
+	}
+}
+
+// 慢/并发安全的 writer：进入写入后打开本地文件句柄（模拟 Windows 下写回占用句柄），
+// 直到收到 release 信号才关闭句柄并返回。
+type blockingWriter struct {
+	entered  chan struct{}
+	release  chan struct{}
+	enterOne sync.Once
+}
+
+func (w *blockingWriter) WriteLocalFileToRemote(_ string, localPath string, _ string) error {
+	w.enterOne.Do(func() { close(w.entered) })
+	f, err := os.Open(localPath)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	<-w.release
+	return nil
+}
+
+type safeEmitter struct {
+	mu     sync.Mutex
+	events []savedEvent
+}
+
+func (e *safeEmitter) EmitEditorSaved(sessionID string, remotePath string, success bool, conflict bool, errMsg string) {
+	e.mu.Lock()
+	e.events = append(e.events, savedEvent{sessionID, remotePath, success, conflict, errMsg})
+	e.mu.Unlock()
+}
+
+func (e *safeEmitter) count() int {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return len(e.events)
+}
+
+// CleanupTempFiles 必须先发出停止、等待在途写回释放本地文件句柄后再删除临时目录，
+// 不能一边上传一边 RemoveAll（Windows 下会因文件被占用导致敏感远端副本残留）。
+func TestCleanupTempFilesWaitsForInFlightUpload(t *testing.T) {
+	remote := &fakeRemote{
+		files: map[string]string{"/r/a.txt": "original"},
+		mods:  map[string]time.Time{"/r/a.txt": time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)},
+	}
+	dir := t.TempDir()
+	subDir := filepath.Join(dir, "term-edit-test")
+	if err := os.Mkdir(subDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	localPath := filepath.Join(subDir, "a.txt")
+	if err := os.WriteFile(localPath, []byte("modified"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	remoteInfo, _ := remote.Stat("/r/a.txt")
+
+	writer := &blockingWriter{entered: make(chan struct{}), release: make(chan struct{})}
+	emitter := &safeEmitter{}
+	svc := newService(fakeProvider{remote: remote}, writer, emitter)
+
+	w := &watcher{
+		key:        editKey("s1", "/r/a.txt"),
+		sessionID:  "s1",
+		remotePath: "/r/a.txt",
+		localDir:   subDir,
+		localPath:  localPath,
+		stop:       make(chan struct{}),
+		done:       make(chan struct{}),
+		remoteMod:  remoteInfo.ModTime(),
+		remoteSize: remoteInfo.Size(),
+	}
+	svc.watchers[w.key] = w
+
+	// 直接驱动一次 uploadBack（在独立 goroutine 中），模拟写回进行到一半；
+	// 写回函数返回后用 close(w.done) 模拟 watch 协程退出（与 watch 的 defer close 一致）。
+	uploadDone := make(chan struct{})
+	go func() {
+		defer close(w.done)
+		defer close(uploadDone)
+		svc.uploadBack(w)
+	}()
+
+	select {
+	case <-writer.entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("写回未进入阻塞 writer")
+	}
+
+	// 并发发起擦除清理：writer 未释放前，临时目录不应被删
+	cleanDone := make(chan error, 1)
+	go func() { cleanDone <- svc.CleanupTempFiles() }()
+
+	select {
+	case err := <-cleanDone:
+		t.Fatalf("写回尚未释放文件句柄时 CleanupTempFiles 就提前返回了 (err=%v)", err)
+	case <-time.After(150 * time.Millisecond):
+		// 预期：仍在等待在途写回退出
+	}
+
+	close(writer.release)
+	select {
+	case err := <-cleanDone:
+		if err != nil {
+			t.Fatalf("CleanupTempFiles 返回错误: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("释放写回后 CleanupTempFiles 未能完成")
+	}
+	<-uploadDone
+
+	if _, err := os.Stat(subDir); !os.IsNotExist(err) {
+		t.Fatalf("擦除后临时目录 %s 仍然存在（err=%v），远端副本残留！", subDir, err)
+	}
+	if got := emitter.count(); got != 0 {
+		t.Fatalf("停止后不应再向前端推送回传成功事件，实际 %d 条", got)
 	}
 }

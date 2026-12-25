@@ -21,6 +21,9 @@ func (t Timestamp) MarshalJSON() ([]byte, error) {
 }
 
 // UnmarshalJSON 宽松解析服务端返回的时间戳（RFC3339Nano，兼容无小数与带偏移）。
+// 字符串为空或格式非法时置为零值并返回 nil（不中断整个响应的 JSON 解码）：
+// 调用方已有按零值处理的保护——Sync 逐条跳过时间戳为零的 blob，并在 SyncTime
+// 为零时保持旧游标不变；若在此返回错误，一条脏数据会让整轮同步永久卡死。
 func (t *Timestamp) UnmarshalJSON(data []byte) error {
 	var s string
 	if err := json.Unmarshal(data, &s); err != nil {
@@ -28,7 +31,8 @@ func (t *Timestamp) UnmarshalJSON(data []byte) error {
 	}
 	parsed, err := timeutil.Parse(s)
 	if err != nil {
-		return err
+		*t = Timestamp(time.Time{})
+		return nil
 	}
 	*t = Timestamp(parsed)
 	return nil

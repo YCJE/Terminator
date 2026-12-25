@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"sync"
 	"terminator-desktop/backend/internal/apperror"
 	"terminator-desktop/backend/internal/crypto"
 	"terminator-desktop/backend/internal/dbgen"
@@ -14,7 +15,14 @@ import (
 	"github.com/google/uuid"
 )
 
-func saveItem[T any](ctx context.Context, q *dbgen.Queries, v *vault.Vault, id string, item T) (string, error) {
+func saveItem[T any](ctx context.Context, q *dbgen.Queries, v *vault.Vault, gate *sync.RWMutex, id string, item T) (string, error) {
+	// gate 与 WipeData / 备份导入的清库写锁互斥：必须覆盖从 GetMasterKey 到 UpsertBlob
+	// 的全过程，且先拿 gate 再请求数据库连接（严禁反向：事务占连接再等 gate）。
+	if gate != nil {
+		gate.RLock()
+		defer gate.RUnlock()
+	}
+
 	mk, err := v.GetMasterKey()
 	if err != nil {
 		return "", err
@@ -148,7 +156,11 @@ func inferLegacyType(raw []byte) ItemType {
 	}
 }
 
-func deleteItem(ctx context.Context, q *dbgen.Queries, v *vault.Vault, id string) error {
+func deleteItem(ctx context.Context, q *dbgen.Queries, v *vault.Vault, gate *sync.RWMutex, id string) error {
+	if gate != nil {
+		gate.RLock()
+		defer gate.RUnlock()
+	}
 	// 检查 vault 是否解锁，与 saveItem/getAllItems 保持一致
 	// 用 IsUnlocked 而非 GetMasterKey，避免不必要地获取主密钥副本
 	if !v.IsUnlocked() {

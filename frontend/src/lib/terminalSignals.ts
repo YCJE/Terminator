@@ -2,12 +2,18 @@
 //
 // 这些控制序列由远端程序或 shell 集成脚本输出，xterm.js 会忽略它们，
 // 因此这里只做旁路解析，不修改写入终端的原始数据。
-// 解析器只对 ESC ] 做线性扫描，未命中时不产生额外对象。
+// 解析器只对 OSC 头（ESC ] 或 C1 0x9d）做线性扫描，未命中时不产生额外对象。
+// 终止符遵循 VT500 状态机：BEL(0x07)、C1 ST(0x9c)、ESC \ 结束序列；
+// CAN(0x18) / SUB(0x1a) 取消当前序列（不触发回调）；OSC 内非 \ 的 ESC 终止当前序列并保留 ESC 继续扫描。
 
 const ESC = 0x1b;
+const C1_OSC = 0x9d;
+const C1_ST = 0x9c;
+const CAN = 0x18;
+const SUB = 0x1a;
 const BEL = 0x07;
 const BACKSLASH = 0x5c;
-const MAX_CARRY = 4096;
+const MAX_CARRY = 16 * 1024;
 
 export interface TerminalSignalHandlers {
     /** OSC 9 / OSC 777 通知 */
@@ -16,7 +22,7 @@ export interface TerminalSignalHandlers {
     onCommandDone?: (exitCode: number | null) => void;
 }
 
-/** 解析 `9;xxx` / `777;notify;title;body` 载荷 */
+/** 解析 `9;xxx` / `777;notify;title;body` / `133;D` 载荷 */
 function handleOsc(code: number, payload: string, handlers: TerminalSignalHandlers): void {
     if (code === 9) {
         const text = payload.trim();
@@ -24,7 +30,6 @@ function handleOsc(code: number, payload: string, handlers: TerminalSignalHandle
         return;
     }
     if (code === 777) {
-        // 777;notify;title;body —— 非 notify 类型的 OSC 777 忽略
         const parts = payload.split(";");
         if (parts[0] === "notify") {
             const title = (parts[1] ?? "").trim();
@@ -34,7 +39,6 @@ function handleOsc(code: number, payload: string, handlers: TerminalSignalHandle
         return;
     }
     if (code === 133) {
-        // 133;D 表示命令执行结束；133;D;<exit code> 可选
         const parts = payload.split(";");
         if (parts[0] === "D") {
             const exitCode = parts[1] !== undefined ? Number.parseInt(parts[1], 10) : Number.NaN;
@@ -45,49 +49,54 @@ function handleOsc(code: number, payload: string, handlers: TerminalSignalHandle
 
 export function createTerminalSignalParser(handlers: TerminalSignalHandlers) {
     let carry = new Uint8Array(0);
+    let skippingLongOsc = false;
 
-    const parse = (segment: Uint8Array): { consumed: number } => {
-        // segment 以 ESC ] 开头；读取数字编号直到 ';' 或终止符
-        let cursor = 2;
-        let code = 0;
+    const parseOsc = (segment: Uint8Array): { consumed: number; cancelled: boolean; payload: string | null } => {
+        const introLen = segment[0] === ESC ? 2 : 1;
+        let cursor = introLen;
         while (cursor < segment.length) {
             const byte = segment[cursor];
             if (byte < 0x30 || byte > 0x39) break;
-            code = code * 10 + (byte - 0x30);
             cursor++;
         }
-        if (cursor >= segment.length) {
-            // 编号还在下一块里，等待拼接后再判断
-            return { consumed: -1 };
-        }
-        if (segment[cursor] !== 0x3b) {
-            // 不是 "数字;" 形式的 OSC，直接跳过 ESC ] 继续扫描
-            return { consumed: 2 };
-        }
-        cursor++; // 跳过 ';'
+        if (cursor >= segment.length) return { consumed: -1, cancelled: true, payload: null };
+        if (segment[cursor] !== 0x3b) return { consumed: introLen, cancelled: true, payload: null };
+        cursor++;
 
-        let end = -1;
-        let skip = 0;
         for (let i = cursor; i < segment.length; i++) {
-            if (segment[i] === BEL) {
-                end = i;
-                skip = 1;
-                break;
+            const b = segment[i];
+            if (b === BEL || b === C1_ST) {
+                let payload = "";
+                for (let j = cursor; j < i; j++) payload += String.fromCharCode(segment[j]);
+                return { consumed: i + 1, cancelled: false, payload };
             }
-            if (segment[i] === ESC && segment[i + 1] === BACKSLASH) {
-                end = i;
-                skip = 2;
-                break;
+            if (b === CAN || b === SUB) {
+                return { consumed: i + 1, cancelled: true, payload: null };
+            }
+            if (b === ESC) {
+                if (i + 1 >= segment.length) return { consumed: -1, cancelled: true, payload: null };
+                if (segment[i + 1] === BACKSLASH) {
+                    let payload = "";
+                    for (let j = cursor; j < i; j++) payload += String.fromCharCode(segment[j]);
+                    return { consumed: i + 2, cancelled: false, payload };
+                }
+                return { consumed: i, cancelled: true, payload: null };
             }
         }
-        if (end < 0) {
-            return { consumed: -1 }; // 序列未结束，等待下一块
-        }
+        return { consumed: -1, cancelled: true, payload: null };
+    };
 
-        let payload = "";
-        for (let i = cursor; i < end; i++) payload += String.fromCharCode(segment[i]);
-        handleOsc(code, payload, handlers);
-        return { consumed: end + skip };
+    const codeOf = (segment: Uint8Array): number => {
+        const introLen = segment[0] === ESC ? 2 : 1;
+        let cursor = introLen;
+        let code = 0;
+        while (cursor < segment.length) {
+            const b = segment[cursor];
+            if (b < 0x30 || b > 0x39) break;
+            code = code * 10 + (b - 0x30);
+            cursor++;
+        }
+        return code;
     };
 
     return (bytes: Uint8Array) => {
@@ -103,32 +112,95 @@ export function createTerminalSignalParser(handlers: TerminalSignalHandlers) {
         }
 
         let offset = 0;
-        while (offset + 2 <= data.length) {
+        if (skippingLongOsc) {
+            let found = false;
+            for (let i = 0; i < data.length; i++) {
+                const b = data[i];
+                if (b === BEL || b === C1_ST || b === CAN || b === SUB) {
+                    offset = i + 1;
+                    found = true;
+                    break;
+                }
+                if (b === ESC) {
+                    if (i + 1 >= data.length) {
+                        carry = data.slice(i);
+                        return;
+                    }
+                    offset = data[i + 1] === BACKSLASH ? i + 2 : i;
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) {
+                carry = data.length > 0 && data[data.length - 1] === ESC ? data.slice(data.length - 1) : new Uint8Array(0);
+                return;
+            }
+            skippingLongOsc = false;
+        }
+
+        while (offset < data.length) {
             let start = -1;
-            for (let i = offset; i + 1 < data.length; i++) {
-                if (data[i] === ESC && data[i + 1] === 0x5d) {
+            let introLen = 2;
+            for (let i = offset; i < data.length; i++) {
+                if (data[i] === ESC && i + 1 < data.length && data[i + 1] === 0x5d) {
                     start = i;
+                    introLen = 2;
+                    break;
+                }
+                if (data[i] === C1_OSC) {
+                    start = i;
+                    introLen = 1;
                     break;
                 }
             }
             if (start < 0) {
-                // 只有末尾恰好是 ESC 时才需要保留一个字节等待 ']'，
-                // 避免高频输出下每块都复制一段尾部数据
-                carry = data[data.length - 1] === ESC
-                    ? data.slice(data.length - 1)
-                    : new Uint8Array(0);
+                // 只有末尾可能是 OSC 头前缀（末尾 ESC，或末尾 ESC ] / 末尾单独 0x9d）时才保留
+                if (data[data.length - 1] === ESC) {
+                    carry = data.slice(data.length - 1);
+                } else if (data.length >= 2 && data[data.length - 2] === ESC && data[data.length - 1] === 0x5d) {
+                    carry = data.slice(data.length - 2);
+                } else if (data[data.length - 1] === C1_OSC) {
+                    carry = data.slice(data.length - 1);
+                } else {
+                    carry = new Uint8Array(0);
+                }
                 return;
             }
 
-            const result = parse(data.subarray(start));
-            if (result.consumed < 0) {
-                const pending = data.slice(start);
-                carry = pending.length > MAX_CARRY ? new Uint8Array(0) : pending;
+            const sub = data.subarray(start);
+            // 先检查头部长度与 ';' 是否已在当前缓冲中
+            let headCursor = introLen;
+            while (headCursor < sub.length && sub[headCursor] >= 0x30 && sub[headCursor] <= 0x39) headCursor++;
+            if (headCursor >= sub.length) {
+                // 数字编号尚未收全
+                if (sub.length > MAX_CARRY) {
+                    skippingLongOsc = true;
+                    carry = new Uint8Array(0);
+                    return;
+                }
+                carry = data.slice(start);
                 return;
             }
-            offset = start + result.consumed;
+
+            const code = codeOf(sub);
+            const result = parseOsc(sub);
+            if (result.consumed < 0) {
+                const pending = sub;
+                if (pending.length > MAX_CARRY) {
+                    skippingLongOsc = true;
+                    carry = new Uint8Array(0);
+                    return;
+                }
+                carry = data.slice(start);
+                return;
+            }
+            if (result.payload !== null && !result.cancelled) {
+                handleOsc(code, result.payload, handlers);
+            }
+            // 注意：遇到 ESC 非 \ 终止时 consumed 指向该 ESC，保证 offset 严格前进
+            offset = start + Math.max(result.consumed, introLen === 1 ? 1 : 2);
         }
 
-        carry = data.slice(offset);
+        carry = new Uint8Array(0);
     };
 }

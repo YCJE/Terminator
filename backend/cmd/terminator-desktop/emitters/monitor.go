@@ -21,21 +21,21 @@ type MonitorErrorPayload struct {
 // WailsMonitorEmitter 通过 Wails 事件总线向前端推送监控采样。
 // 它实现了 monitor.Emitter 接口（结构化匹配，无需显式声明）。
 type WailsMonitorEmitter struct {
-	app *application.App
+	queue *eventQueue
 }
 
 func NewWailsMonitorEmitter(app *application.App) *WailsMonitorEmitter {
-	return &WailsMonitorEmitter{app: app}
+	return &WailsMonitorEmitter{queue: newWailsEventQueue(app)}
 }
 
 // EmitMonitorSample 推送一次完整采样。
 func (e *WailsMonitorEmitter) EmitMonitorSample(sample monitor.MonitorSample) {
-	e.app.Event.Emit(MonitorSampleEvent, sample)
+	e.queue.enqueue(MonitorSampleEvent, sample)
 }
 
 // EmitMonitorError 推送采集失败通知；前端据此停止面板刷新并提示原因。
 func (e *WailsMonitorEmitter) EmitMonitorError(sessionID string, message string) {
-	e.app.Event.Emit(MonitorErrorEvent, MonitorErrorPayload{
+	e.queue.enqueue(MonitorErrorEvent, MonitorErrorPayload{
 		SessionID: sessionID,
 		Message:   message,
 	})

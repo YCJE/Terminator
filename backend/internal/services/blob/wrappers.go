@@ -2,6 +2,7 @@ package blob
 
 import (
 	"context"
+	"sync"
 	"terminator-desktop/backend/internal/dbgen"
 	"terminator-desktop/backend/internal/vault"
 
@@ -11,12 +12,20 @@ import (
 // wrappers for wails
 
 type HostService struct {
-	q *dbgen.Queries
-	v *vault.Vault
+	q        *dbgen.Queries
+	v        *vault.Vault
+	dataGate *sync.RWMutex
 }
 
 func NewHostService(q *dbgen.Queries, v *vault.Vault) *HostService {
 	return &HostService{q: q, v: v}
+}
+
+// SetDataGate 注入与擦除/备份恢复共享的数据写入门闩。
+//
+//wails:ignore 仅由后端装配（main.go）调用，不暴露给前端
+func (s *HostService) SetDataGate(gate *sync.RWMutex) {
+	s.dataGate = gate
 }
 
 func (s *HostService) Save(ctx context.Context, host Host) (string, error) {
@@ -24,7 +33,7 @@ func (s *HostService) Save(ctx context.Context, host Host) (string, error) {
 		host.ID = uuid.New().String()
 	}
 	host.Type = TypeHost // just in case
-	return saveItem(ctx, s.q, s.v, host.ID, host)
+	return saveItem(ctx, s.q, s.v, s.dataGate, host.ID, host)
 }
 
 func (s *HostService) GetAll(ctx context.Context) ([]Host, error) {
@@ -32,16 +41,24 @@ func (s *HostService) GetAll(ctx context.Context) ([]Host, error) {
 }
 
 func (s *HostService) Delete(ctx context.Context, id string) error {
-	return deleteItem(ctx, s.q, s.v, id)
+	return deleteItem(ctx, s.q, s.v, s.dataGate, id)
 }
 
 type KeyService struct {
-	q *dbgen.Queries
-	v *vault.Vault
+	q        *dbgen.Queries
+	v        *vault.Vault
+	dataGate *sync.RWMutex
 }
 
 func NewKeyService(q *dbgen.Queries, v *vault.Vault) *KeyService {
 	return &KeyService{q: q, v: v}
+}
+
+// SetDataGate 注入与擦除/备份恢复共享的数据写入门闩。
+//
+//wails:ignore 仅由后端装配（main.go）调用，不暴露给前端
+func (s *KeyService) SetDataGate(gate *sync.RWMutex) {
+	s.dataGate = gate
 }
 
 func (s *KeyService) Save(ctx context.Context, key SavedKey) (string, error) {
@@ -54,7 +71,7 @@ func (s *KeyService) Save(ctx context.Context, key SavedKey) (string, error) {
 		key.ID = uuid.New().String()
 	}
 	key.Type = TypeKey // just in case
-	return saveItem(ctx, s.q, s.v, key.ID, key)
+	return saveItem(ctx, s.q, s.v, s.dataGate, key.ID, key)
 }
 
 func (s *KeyService) GetAll(ctx context.Context) ([]SavedKey, error) {
@@ -62,17 +79,25 @@ func (s *KeyService) GetAll(ctx context.Context) ([]SavedKey, error) {
 }
 
 func (s *KeyService) Delete(ctx context.Context, id string) error {
-	return deleteItem(ctx, s.q, s.v, id)
+	return deleteItem(ctx, s.q, s.v, s.dataGate, id)
 }
 
 // SnippetService 提供代码片段的 CRUD 操作（Wails 绑定）
 type SnippetService struct {
-	q *dbgen.Queries
-	v *vault.Vault
+	q        *dbgen.Queries
+	v        *vault.Vault
+	dataGate *sync.RWMutex
 }
 
 func NewSnippetService(q *dbgen.Queries, v *vault.Vault) *SnippetService {
 	return &SnippetService{q: q, v: v}
+}
+
+// SetDataGate 注入与擦除/备份恢复共享的数据写入门闩。
+//
+//wails:ignore 仅由后端装配（main.go）调用，不暴露给前端
+func (s *SnippetService) SetDataGate(gate *sync.RWMutex) {
+	s.dataGate = gate
 }
 
 func (s *SnippetService) Save(ctx context.Context, snippet Snippet) (string, error) {
@@ -80,7 +105,7 @@ func (s *SnippetService) Save(ctx context.Context, snippet Snippet) (string, err
 		snippet.ID = uuid.New().String()
 	}
 	snippet.Type = TypeSnippet // 确保类型正确
-	return saveItem(ctx, s.q, s.v, snippet.ID, snippet)
+	return saveItem(ctx, s.q, s.v, s.dataGate, snippet.ID, snippet)
 }
 
 func (s *SnippetService) GetAll(ctx context.Context) ([]Snippet, error) {
@@ -88,5 +113,5 @@ func (s *SnippetService) GetAll(ctx context.Context) ([]Snippet, error) {
 }
 
 func (s *SnippetService) Delete(ctx context.Context, id string) error {
-	return deleteItem(ctx, s.q, s.v, id)
+	return deleteItem(ctx, s.q, s.v, s.dataGate, id)
 }

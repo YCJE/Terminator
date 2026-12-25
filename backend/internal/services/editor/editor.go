@@ -116,6 +116,16 @@ func (w *watcher) requestStop() {
 	w.stopOnce.Do(func() { close(w.stop) })
 }
 
+// watcherStopped 非阻塞检查监听是否已被要求停止（锁库/擦除/会话关闭）。
+func watcherStopped(w *watcher) bool {
+	select {
+	case <-w.stop:
+		return true
+	default:
+		return false
+	}
+}
+
 // Service 用系统默认程序编辑远端文件，并在保存后自动回传。
 type Service struct {
 	remote  RemoteProvider
@@ -314,6 +324,9 @@ func (s *Service) OpenRemoteFile(sessionID string, remotePath string) (string, e
 
 	if err := openWithDefaultApp(localPath); err != nil {
 		s.removeWatcher(key)
+		// 此时 go s.watch(w) 尚未启动，必须在这里关闭 w.done：否则并发执行的
+		// CleanupTempFiles 若在清表前已抓到该 w，会等不到 w.done 白白超时 10 秒。
+		close(w.done)
 		_ = os.RemoveAll(localDir)
 		return "", err
 	}
@@ -411,6 +424,9 @@ func (s *Service) watch(w *watcher) {
 		}
 		dirty = false
 		stable = 0
+		if watcherStopped(w) {
+			return
+		}
 		switch s.uploadBack(w) {
 		case uploadOK:
 			w.retryAt = time.Time{}
@@ -459,11 +475,23 @@ func isSessionGone(err error) bool {
 	return errors.As(err, &appErr) && appErr.Code == apperror.CodeSSHSessionNotFound
 }
 
+// emitSavedIfActive 仅在监听未停止时向前端推送回传结果。
+// CleanupTempFiles / Close 发起停止后不应再向前端推送"已保存/冲突"事件。
+func (s *Service) emitSavedIfActive(w *watcher, success bool, conflict bool, errMsg string) {
+	if !watcherStopped(w) {
+		s.emitter.EmitEditorSaved(w.sessionID, w.remotePath, success, conflict, errMsg)
+	}
+}
+
 // uploadBack 把本地临时文件写回远端。远端在此期间被他人修改时只推送一次冲突事件。
 func (s *Service) uploadBack(w *watcher) uploadOutcome {
+	if watcherStopped(w) {
+		return uploadAbandoned
+	}
+
 	client, err := s.remote.GetSFTPClient(w.sessionID)
 	if err != nil {
-		s.emitter.EmitEditorSaved(w.sessionID, w.remotePath, false, false, err.Error())
+		s.emitSavedIfActive(w, false, false, err.Error())
 		if isSessionGone(err) {
 			return uploadAbandoned
 		}
@@ -479,8 +507,8 @@ func (s *Service) uploadBack(w *watcher) uploadOutcome {
 		if !info.ModTime().Equal(w.remoteMod) || info.Size() != w.remoteSize {
 			if !w.conflictNotified {
 				w.conflictNotified = true
-				s.emitter.EmitEditorSaved(
-					w.sessionID, w.remotePath, false, true,
+				s.emitSavedIfActive(
+					w, false, true,
 					"远端文件已被其他程序修改，已跳过本次自动保存",
 				)
 			}
@@ -490,22 +518,28 @@ func (s *Service) uploadBack(w *watcher) uploadOutcome {
 		// 远端文件已被删除：自动保存不应把它重新创建出来
 		if !w.conflictNotified {
 			w.conflictNotified = true
-			s.emitter.EmitEditorSaved(
-				w.sessionID, w.remotePath, false, true,
+			s.emitSavedIfActive(
+				w, false, true,
 				"远端文件已被删除，已跳过本次自动保存",
 			)
 		}
 		return uploadConflict
 	default:
-		s.emitter.EmitEditorSaved(
-			w.sessionID, w.remotePath, false, false,
+		s.emitSavedIfActive(
+			w, false, false,
 			fmt.Sprintf("读取远端文件状态失败: %v", statErr),
 		)
 		return uploadFailed
 	}
 
+	// 写远端前再次检查停止标记：擦除数据/锁库一旦发起，就不能再启动新的写回，
+	// 否则既违背擦除语义，也会拉长本地临时文件句柄的占用时间。
+	if watcherStopped(w) {
+		return uploadAbandoned
+	}
+
 	if err := s.writer.WriteLocalFileToRemote(w.sessionID, w.localPath, w.remotePath); err != nil {
-		s.emitter.EmitEditorSaved(w.sessionID, w.remotePath, false, false, err.Error())
+		s.emitSavedIfActive(w, false, false, err.Error())
 		// Stat 与写入之间会话可能刚好断开，同样不能按瞬时故障无限重试
 		if isSessionGone(err) {
 			return uploadAbandoned
@@ -515,7 +549,7 @@ func (s *Service) uploadBack(w *watcher) uploadOutcome {
 	// 以本次写入后的远端状态作为下一轮基准，避免下一次保存被判成冲突。
 	// 写回已成功，Stat 偶发失败时短暂重试；仍失败则保留旧基准，由下一轮的
 	// 前置检查处理（那次失败会作为可重试错误而不是误报冲突）。
-	for attempt := 0; attempt < 3; attempt++ {
+	for attempt := 0; attempt < 3 && !watcherStopped(w); attempt++ {
 		if info, statErr = client.Stat(w.remotePath); statErr == nil {
 			w.remoteMod = info.ModTime()
 			w.remoteSize = info.Size()
@@ -524,7 +558,7 @@ func (s *Service) uploadBack(w *watcher) uploadOutcome {
 		time.Sleep(100 * time.Millisecond)
 	}
 	w.conflictNotified = false
-	s.emitter.EmitEditorSaved(w.sessionID, w.remotePath, true, false, "")
+	s.emitSavedIfActive(w, true, false, "")
 	return uploadOK
 }
 
@@ -541,11 +575,15 @@ func (s *Service) removeWatcher(key string) {
 	}
 }
 
+// cleanupTempWaitTimeout 是 CleanupTempFiles 等待单个在途 watch 协程退出的上限。
+const cleanupTempWaitTimeout = 10 * time.Second
+
 // CleanupTempFiles 停止全部监听并删除各自的临时目录（擦除数据时调用）。
 //
 // 与 Close 不同：临时目录里保存着远端文件的完整副本，擦除数据时必须一并删除，
 // 否则用户以为已清空，磁盘上仍留有一份可读的远端文件。
-func (s *Service) CleanupTempFiles() {
+// 返回清理错误供上层记录告警，而不是静默吞掉删除失败。
+func (s *Service) CleanupTempFiles() error {
 	s.mu.Lock()
 	list := make([]*watcher, 0, len(s.watchers))
 	for _, w := range s.watchers {
@@ -553,10 +591,26 @@ func (s *Service) CleanupTempFiles() {
 	}
 	s.watchers = make(map[string]*watcher)
 	s.mu.Unlock()
+
+	// 先统一发出停止信号，让全部监听协程停止发起新的远端写入并尽快退出；
+	// 再等待各自 w.done（watch 协程 defer 关闭，代表已不再访问本地文件）后删目录。
+	// 若发出 stop 后立刻 RemoveAll：Windows 下 WriteLocalFileToRemote 仍打开的
+	// 本地文件句柄会让 RemoveAll 失败，远端敏感文件副本永久残留在 %TEMP%。
 	for _, w := range list {
 		w.requestStop()
-		_ = os.RemoveAll(w.localDir)
 	}
+	var errs []error
+	for _, w := range list {
+		select {
+		case <-w.done:
+		case <-time.After(cleanupTempWaitTimeout):
+			errs = append(errs, fmt.Errorf("等待外部编辑监听退出超时（目录 %s）", w.localDir))
+		}
+		if err := os.RemoveAll(w.localDir); err != nil {
+			errs = append(errs, fmt.Errorf("删除外部编辑临时目录 %s 失败: %w", w.localDir, err))
+		}
+	}
+	return errors.Join(errs...)
 }
 
 // Close 停止所有监听协程（关闭应用或切换保险库时调用）。

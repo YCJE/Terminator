@@ -18,6 +18,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/google/uuid"
 )
 
 // 远端解压命令的超时：解压大归档可能需要较长时间，但不应无限挂起。
@@ -225,7 +227,9 @@ func (s *SftpService) UploadDirArchive(sessionID string, transferID string, loca
 	}
 
 	displayName := archiveTopName(cleanLocal) + ".zip"
-	remoteArchive := path.Join(targetDir, fmt.Sprintf(".terminator-upload-%d.zip", time.Now().UnixNano()))
+	// 不能用 UnixNano 单独作文件名：Windows 时钟滴答内并发上传到同一目录会生成同名
+	// 远端临时压缩包互相覆盖，解压时内容串台。使用 UUID 保证每次上传独立命名。
+	remoteArchive := path.Join(targetDir, fmt.Sprintf(".terminator-upload-%s.zip", uuid.NewString()))
 
 	if zipSize > 0 {
 		s.emitter.EmitTransferProgress(sessionID, transferID, displayName, 0, zipSize)
@@ -236,7 +240,7 @@ func (s *SftpService) UploadDirArchive(sessionID string, transferID string, loca
 		zipSize, 0,
 	); err != nil {
 		_ = client.Remove(remoteArchive)
-		// uploadOne 失败时会保留续传用的 part 文件；临时压缩包名带时间戳，
+		// uploadOne 失败时会保留续传用的 part 文件；临时压缩包名带唯一随机后缀，
 		// 下次上传不会命中断点，必须一并删除，否则目标目录里会留下整份残留。
 		// part 名包含源端修改时间与传输 ID，这里按同样的输入重建名称。
 		zipModTime := time.Time{}

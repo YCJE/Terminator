@@ -14,6 +14,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/aymanbagabas/go-pty"
 )
@@ -92,13 +93,24 @@ func (s *LocalShellService) Start(sessionID string, shell string) error {
 
 	go s.readLoop(sessionID, current)
 	go func() {
-		// shell 退出（例如输入 exit）后回收资源并通知前端
+		// shell 退出（例如输入 exit）后，ConPTY/PTY 主控端缓冲区里通常还有退出前
+		// 的最后一段输出尚未被 readLoop 读走。cmd.Wait 一返回就 teardown 关闭 PTY，
+		// 会与 readLoop 竞争丢掉末尾输出（表现为最后一行报错/结果凭空消失）。
+		// 因此先给 readLoop 一个宽限期读完剩余数据：正常情况 PTY 读到 EOF 后
+		// readLoop 会立即触发 teardown（closeOnce 保证只清理与通知一次）；
+		// 若有孙进程占用 PTY 从端导致不 EOF，宽限期到后兜底强制回收。
 		_ = cmd.Wait()
+		timer := time.NewTimer(exitDrainGrace)
+		defer timer.Stop()
+		<-timer.C
 		s.teardown(sessionID, current)
 	}()
 
 	return nil
 }
+
+// exitDrainGrace 是 shell 主进程退出后等待 PTY 剩余输出排空的最长时间。
+const exitDrainGrace = time.Second
 
 // Input 把键盘输入写入本地 shell。
 func (s *LocalShellService) Input(sessionID string, data string) error {

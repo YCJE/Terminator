@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"strings"
 	"time"
 
 	"terminator-desktop/backend/internal/crypto"
@@ -82,6 +83,7 @@ func (s *SyncService) syncWebDAV(ctx context.Context, cfg WebDAVConfig) error {
 
 	// 3. 解析远端数据（若存在）
 	remoteBlobs := map[string]webdavBlob{}
+	remoteSyncTime := ""
 	if len(remoteCiphertext) > 0 {
 		plainJSON, err := crypto.UnpackAndDecrypt(string(remoteCiphertext), masterKey)
 		if err != nil {
@@ -92,9 +94,33 @@ func (s *SyncService) syncWebDAV(ctx context.Context, cfg WebDAVConfig) error {
 		if err = json.Unmarshal(plainJSON, &remoteData); err != nil {
 			return fmt.Errorf("解析远端同步数据失败: %w", err)
 		}
+		remoteSyncTime = remoteData.SyncTime
 
 		for _, rb := range remoteData.Blobs {
+			if strings.TrimSpace(rb.ID) == "" {
+				continue
+			}
+			parsed, perr := timeutil.Parse(rb.UpdatedAt)
+			if perr != nil {
+				// 非法时间戳条目直接跳过：写入 updated_at 文本列后会破坏字典序比较，
+				// 导致后续真正更新的副本被 UpsertBlobIfNewer 永久拒绝。
+				continue
+			}
+			rb.UpdatedAt = timeutil.Format(parsed)
 			remoteBlobs[rb.ID] = rb
+		}
+	}
+
+	// 远端包在上次同步后是否被重新上传过：
+	// 本地 last_sync_time 记录的是上一轮 PUT 完成时刻，而包内 SyncTime 是 PUT 方打包时刻。
+	// 若包内 SyncTime 仍不晚于 last_sync_time，说明 WebDAV 上这个包就是我们上一轮
+	// 自己写上去的那个包（里面的 rb 并非新出现的远端修改），本地与 rb 密文不同必然是
+	// 本地在上次同步后新改的（例如用户刚解决冲突选了本地）——直接由本地覆盖上传即可，
+	// 不能再次报冲突，否则刚删掉的冲突会在下一轮原地复活。
+	remotePackageChanged := true
+	if st, serr := timeutil.Parse(remoteSyncTime); serr == nil && lastSyncString != "" {
+		if lst, lerr := timeutil.Parse(lastSyncString); lerr == nil {
+			remotePackageChanged = st.After(lst)
 		}
 	}
 
@@ -103,10 +129,14 @@ func (s *SyncService) syncWebDAV(ctx context.Context, cfg WebDAVConfig) error {
 	localDBWrites := make([]dbgen.UpsertBlobIfNewerParams, 0)
 
 	for id, lb := range localBlobs {
+		at := lb.UpdatedAt
+		if t, perr := timeutil.Parse(at); perr == nil {
+			at = timeutil.Format(t)
+		}
 		merged[id] = webdavBlob{
 			ID:        lb.ID,
 			Blob:      lb.Blob,
-			UpdatedAt: lb.UpdatedAt,
+			UpdatedAt: at,
 			IsDeleted: lb.IsDeleted,
 		}
 	}
@@ -128,7 +158,13 @@ func (s *SyncService) syncWebDAV(ctx context.Context, cfg WebDAVConfig) error {
 			continue
 		}
 
-		if isConcurrentEdit(local.Blob, rb.Blob, local.UpdatedAt, rb.UpdatedAt, baseBound) {
+		if local.Blob == rb.Blob {
+			// 两端密文已经收敛一致：清除残留的已过期冲突记录，避免幽灵徽标永久存在
+			if err = s.q.DeleteConflict(ctx, id); err != nil {
+				return fmt.Errorf("清理已收敛的冲突记录失败 (id=%s): %w", id, err)
+			}
+		} else if (remotePackageChanged || lastSyncString == "") &&
+			isConcurrentEdit(local.Blob, rb.Blob, local.UpdatedAt, rb.UpdatedAt, baseBound) {
 			if err = s.recordConflict(ctx, dbgen.UpsertConflictParams{
 				BlobID:          id,
 				LocalBlob:       local.Blob,
@@ -272,7 +308,8 @@ func (s *SyncService) loadAllLocalBlobs(ctx context.Context) (map[string]dbgen.E
 func buildSyncFileURL(baseURL string) (string, error) {
 	u, err := url.Parse(baseURL)
 	if err != nil {
-		return "", err
+		// 不 %w 包装 url.Parse 原始错误：其中包含未脱敏的完整 URL（可能含明文密码）
+		return "", fmt.Errorf("无效的 WebDAV URL（%s）", webdav.RedactURL(baseURL))
 	}
 	u = u.JoinPath(syncFileName)
 	return u.String(), nil

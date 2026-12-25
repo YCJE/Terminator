@@ -7,7 +7,7 @@ import (
 )
 
 type WailsSyncEmitter struct {
-	app *application.App
+	queue *eventQueue
 }
 
 type SyncErrorPayload struct {
@@ -21,15 +21,15 @@ const (
 )
 
 func NewWailsSyncEmitter(app *application.App) *WailsSyncEmitter {
-	return &WailsSyncEmitter{app: app}
+	return &WailsSyncEmitter{queue: newWailsEventQueue(app)}
 }
 
 func (e *WailsSyncEmitter) EmitStatus(status sync.SyncStatus) {
-	e.app.Event.Emit(SyncStatusEvent, status)
+	e.queue.enqueue(SyncStatusEvent, status)
 }
 
 func (e *WailsSyncEmitter) EmitUpdatesAvailable() {
-	e.app.Event.Emit(SyncUpdatesAvailableEvent, true)
+	e.queue.enqueue(SyncUpdatesAvailableEvent, true)
 }
 
 func (e *WailsSyncEmitter) EmitSyncError(err error) {
@@ -37,5 +37,5 @@ func (e *WailsSyncEmitter) EmitSyncError(err error) {
 		Err: err.Error(),
 	}
 
-	e.app.Event.Emit(SyncErrorEvent, payload)
+	e.queue.enqueue(SyncErrorEvent, payload)
 }

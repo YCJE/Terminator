@@ -5,7 +5,9 @@ import (
 	"errors"
 	"testing"
 
+	"terminator-desktop/backend/internal/api"
 	"terminator-desktop/backend/internal/apperror"
+	"terminator-desktop/backend/internal/vault"
 )
 
 // 口令长度必须按字符数校验。4 个汉字只有 4 个字符，但占 12 字节；
@@ -125,5 +127,48 @@ func TestResetLoginFailuresClearsLock(t *testing.T) {
 
 	if d := s.loginThrottleRemaining(); d != 0 {
 		t.Errorf("重置后不应再锁定，实际剩余 %v", d)
+	}
+}
+
+type recordingPauser struct {
+	onPause  func()
+	onResume func()
+}
+
+func (p *recordingPauser) PauseSync() func() {
+	if p.onPause != nil {
+		p.onPause()
+	}
+	return func() {
+		if p.onResume != nil {
+			p.onResume()
+		}
+	}
+}
+
+// LockVault 必须先暂停同步再锁保险库（防止在途 Authenticate 在锁定后重新写入云端 Token）。
+func TestLockVaultPausesSyncBeforeLockingVault(t *testing.T) {
+	v := vault.New()
+	v.Unlock(make([]byte, 32), make([]byte, 32))
+	c := api.NewClient()
+
+	unlockedAtPause := false
+	lockedAtResume := false
+	s := &AuthService{vault: v, client: c}
+	s.SetSyncPauser(&recordingPauser{
+		onPause:  func() { unlockedAtPause = v.IsUnlocked() },
+		onResume: func() { lockedAtResume = !v.IsUnlocked() },
+	})
+
+	s.LockVault()
+
+	if !unlockedAtPause {
+		t.Fatal("PauseSync 应在保险库上锁之前被调用")
+	}
+	if !lockedAtResume {
+		t.Fatal("恢复同步（resume）应在保险库已上锁之后执行")
+	}
+	if v.IsUnlocked() {
+		t.Fatal("LockVault 后保险库应处于锁定状态")
 	}
 }
